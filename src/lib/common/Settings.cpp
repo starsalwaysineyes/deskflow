@@ -390,6 +390,26 @@ QVariant Settings::defaultValue(const QString &key)
   return QVariant();
 }
 
+bool Settings::isBluetoothEnabled()
+{
+#ifdef Q_OS_MACOS
+  return value(Core::BluetoothEnabled).toBool();
+#else
+  return false;
+#endif
+}
+
+// Use loopback for the local side of the BLE transport. Preserve both LAN settings.
+QString Settings::clientRemoteHost()
+{
+  return isBluetoothEnabled() ? QStringLiteral("127.0.0.1") : value(Client::RemoteHost).toString();
+}
+
+QString Settings::networkInterface()
+{
+  return isBluetoothEnabled() ? QStringLiteral("127.0.0.1") : value(Core::Interface).toString();
+}
+
 QSettingsProxy &Settings::proxy()
 {
   return *instance()->m_settingsProxy;

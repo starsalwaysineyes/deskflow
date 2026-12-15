@@ -49,6 +49,8 @@ public:
   };
   struct Core
   {
+    inline static const auto BluetoothEnabled = QStringLiteral("core/bluetoothEnabled");
+    inline static const auto BluetoothService = QStringLiteral("core/bluetoothService");
     inline static const auto CoreMode = QStringLiteral("core/coreMode");
     inline static const auto Interface = QStringLiteral("core/interface");
     inline static const auto LastVersion = QStringLiteral("core/lastVersion");
@@ -197,6 +199,9 @@ public:
   static QVariant value(const QString &key = QString());
   static void restoreDefaultSettings();
   static QVariant defaultValue(const QString &key);
+  static bool isBluetoothEnabled();
+  static QString clientRemoteHost();
+  static QString networkInterface();
   static bool isServerConfigFileReadable();
   static bool isWritable();
   static bool isPortableMode();
@@ -282,6 +287,8 @@ private:
     , Client::RecentRemoteHosts
     , Client::YScrollScale
     , Client::XScrollScale
+    , Core::BluetoothEnabled
+    , Core::BluetoothService
     , Core::CoreMode
     , Core::Interface
     , Core::LastVersion
@@ -347,6 +354,7 @@ private:
     , Gui::ShownServerFirstStartMessage
     , Gui::ShowVersionInTitle
     , Gui::IgnoreMissingKeyboardLayouts
+    , Core::BluetoothEnabled
     , Core::PreventSleep
     , Core::EnableEnterCommand
     , Core::EnableExitCommand

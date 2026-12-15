@@ -42,6 +42,8 @@
 	<!-- Local Lan Entitlements -->
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>This app uses local network permissions for communication between a Deskflow server and clients.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Deskflow uses Bluetooth to share your keyboard and mouse with the paired Mac.</string>
 	<key>com.apple.security.networking.local</key>
 	<true/>
 

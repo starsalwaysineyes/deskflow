@@ -487,6 +487,10 @@ Do you want to connect to the server?
 <context>
     <name>MainWindow</name>
     <message>
+        <source>Bluetooth LE</source>
+        <translation>低功耗蓝牙</translation>
+    </message>
+    <message>
         <source>This computer&apos;s name:</source>
         <translation>此计算机名称：</translation>
     </message>
@@ -1105,6 +1109,38 @@ Enabling this setting will disable the server config GUI.</source>
 </context>
 <context>
     <name>SettingsDialog</name>
+    <message>
+        <source>Use Bluetooth LE</source>
+        <translation>使用低功耗蓝牙</translation>
+    </message>
+    <message>
+        <source>Service ID</source>
+        <translation>服务 ID</translation>
+    </message>
+    <message>
+        <source>Paste the service ID from the server</source>
+        <translation>粘贴服务端生成的服务 ID</translation>
+    </message>
+    <message>
+        <source>Generate ID</source>
+        <translation>生成 ID</translation>
+    </message>
+    <message>
+        <source>Generate an ID on the server and use it on both Macs. Keep TLS and client verification enabled.</source>
+        <translation>在服务端生成 ID，两台 Mac 使用同一个 ID。请开启 TLS 和客户端证书验证。</translation>
+    </message>
+    <message>
+        <source>Bluetooth LE</source>
+        <translation>低功耗蓝牙</translation>
+    </message>
+    <message>
+        <source>Enter the same valid service UUID on both Macs.</source>
+        <translation>请在两台 Mac 上填写同一个有效的服务 UUID。</translation>
+    </message>
+    <message>
+        <source>Enable TLS and client verification to use Bluetooth.</source>
+        <translation>使用蓝牙前，请开启 TLS 和客户端证书验证。</translation>
+    </message>
     <message>
         <source>Preferences</source>
         <translation>首选项</translation>

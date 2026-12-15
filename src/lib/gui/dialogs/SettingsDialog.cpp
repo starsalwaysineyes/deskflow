@@ -21,6 +21,7 @@
 #include <QDir>
 #include <QFileDialog>
 #include <QMessageBox>
+#include <QUuid>
 
 using namespace deskflow::gui;
 
@@ -32,6 +33,8 @@ SettingsDialog::SettingsDialog(QWidget *parent, const ServerConfig &serverConfig
 {
 
   ui->setupUi(this);
+  ui->groupBluetooth->setVisible(deskflow::platform::isMac());
+  ui->btnBluetoothGenerate->setVisible(!isClientMode());
   layout()->addWidget(m_buttonBox);
   ui->tabWidget->setCurrentIndex(0);
 
@@ -105,6 +108,14 @@ void SettingsDialog::initConnections() const
   connect(ui->cbRunExitCommand, &QCheckBox::toggled, ui->lineCommandExit, &QLineEdit::setEnabled);
 
   connect(ui->groupSecurity, &QGroupBox::toggled, this, &SettingsDialog::updateTlsControlsEnabled);
+  connect(ui->groupBluetooth, &QGroupBox::toggled, this, &SettingsDialog::updateBluetoothControls);
+  connect(ui->groupBluetooth, &QGroupBox::toggled, this, &SettingsDialog::setButtonBoxEnabledButtons);
+  connect(ui->lineBluetoothService, &QLineEdit::textChanged, this, &SettingsDialog::setButtonBoxEnabledButtons);
+  connect(ui->btnBluetoothGenerate, &QPushButton::clicked, this, [this] {
+    ui->lineBluetoothService->setText(QUuid::createUuid().toString(QUuid::WithoutBraces));
+    ui->lineBluetoothService->selectAll();
+    ui->lineBluetoothService->setFocus();
+  });
   connect(ui->groupService, &QGroupBox::toggled, this, &SettingsDialog::updateControls);
   connect(ui->btnClearAllSettings, &QPushButton::clicked, this, &SettingsDialog::resetAllSettings);
   connect(ui->btnTlsRegenCert, &QPushButton::clicked, this, &SettingsDialog::regenCertificates);
@@ -220,6 +231,23 @@ void SettingsDialog::updateText()
 
 void SettingsDialog::accept()
 {
+  if (deskflow::platform::isMac()) {
+    const bool bluetooth = ui->groupBluetooth->isChecked();
+    const auto service = ui->lineBluetoothService->text().trimmed();
+    if (bluetooth && QUuid(service).isNull()) {
+      QMessageBox::warning(this, tr("Bluetooth LE"), tr("Enter the same valid service UUID on both Macs."));
+      ui->tabWidget->setCurrentWidget(ui->tabNetwork);
+      ui->lineBluetoothService->setFocus();
+      return;
+    }
+    if (bluetooth && (!ui->groupSecurity->isChecked() || !ui->cbRequireClientCert->isChecked())) {
+      QMessageBox::warning(this, tr("Bluetooth LE"), tr("Enable TLS and client verification to use Bluetooth."));
+      ui->tabWidget->setCurrentWidget(ui->tabNetwork);
+      return;
+    }
+    Settings::setValue(Settings::Core::BluetoothService, service);
+    Settings::setValue(Settings::Core::BluetoothEnabled, bluetooth);
+  }
   Settings::setValue(Settings::Core::Port, ui->sbPort->value());
   Settings::setValue(Settings::Core::Interface, ui->comboInterface->currentData());
   Settings::setValue(Settings::Log::Level, ui->comboLogLevel->currentData());
@@ -255,6 +283,8 @@ void SettingsDialog::accept()
 
 void SettingsDialog::loadFromConfig()
 {
+  ui->lineBluetoothService->setText(Settings::value(Settings::Core::BluetoothService).toString());
+  ui->groupBluetooth->setChecked(Settings::isBluetoothEnabled());
   ui->sbPort->setValue(Settings::value(Settings::Core::Port).toInt());
   ui->comboLogLevel->setCurrentIndex(
       ui->comboLogLevel->findData(Settings::logLevelText(), Qt::UserRole, Qt::MatchFixedString)
@@ -336,7 +366,20 @@ void SettingsDialog::updateTlsControlsEnabled()
   ui->lblTlsCert->setEnabled(enabled);
   ui->widgetTlsCert->setEnabled(enabled);
   ui->btnTlsRegenCert->setEnabled(enabled);
-  ui->cbRequireClientCert->setEnabled(enabled && !isClientMode());
+  ui->cbRequireClientCert->setEnabled(enabled && !isClientMode() && !ui->groupBluetooth->isChecked());
+}
+
+void SettingsDialog::updateBluetoothControls()
+{
+  const bool bluetooth = ui->groupBluetooth->isChecked();
+  ui->groupBluetooth->setEnabled(Settings::isWritable());
+  ui->sbPort->setMinimum(bluetooth ? 1 : 0);
+  ui->comboInterface->setEnabled(Settings::isWritable() && !bluetooth);
+  if (bluetooth) {
+    ui->groupSecurity->setChecked(true);
+    ui->cbRequireClientCert->setChecked(true);
+  }
+  updateTlsControlsEnabled();
 }
 
 bool SettingsDialog::isClientMode() const
@@ -369,7 +412,6 @@ void SettingsDialog::updateControls()
   const bool logToFile = ui->groupLogToFile->isChecked();
 
   ui->sbPort->setEnabled(writable);
-  ui->comboInterface->setEnabled(writable);
   ui->comboLogLevel->setEnabled(writable);
   ui->groupLogToFile->setEnabled(writable);
   ui->comboLanguage->setEnabled(writable);
@@ -403,6 +445,7 @@ void SettingsDialog::updateControls()
   ui->widgetLogFilename->setEnabled(writable && logToFile);
 
   updateTlsControls();
+  updateBluetoothControls();
 }
 
 void SettingsDialog::updateRequestedKeySize() const
@@ -423,6 +466,8 @@ bool SettingsDialog::isModified() const
   const bool ignoreInterface = !m_interfaceSetOnLoad && (ui->comboInterface->currentIndex() == 0);
 
   bool modified =
+      (ui->groupBluetooth->isChecked() != Settings::isBluetoothEnabled()) ||
+      (ui->lineBluetoothService->text() != Settings::value(Settings::Core::BluetoothService).toString()) ||
       (ui->sbPort->value() != Settings::value(Settings::Core::Port).toInt()) ||
       (ui->comboLogLevel->currentData() != Settings::logLevelText()) ||
       (ui->groupLogToFile->isChecked() != Settings::value(Settings::Log::ToFile).toBool()) ||
@@ -458,6 +503,7 @@ bool SettingsDialog::isDefault() const
       static_cast<int>(LogLevel::fromOption(Settings::defaultValue(Settings::Log::Level).toString()));
 
   return (
+      !ui->groupBluetooth->isChecked() && ui->lineBluetoothService->text().isEmpty() &&
       (ui->sbPort->value() == Settings::defaultValue(Settings::Core::Port).toInt()) &&
       (ui->comboLogLevel->currentIndex() == logLevelIndex) &&
       (ui->groupLogToFile->isChecked() == Settings::defaultValue(Settings::Log::ToFile).toBool()) &&
@@ -486,6 +532,8 @@ bool SettingsDialog::isDefault() const
 
 void SettingsDialog::resetToDefault()
 {
+  ui->groupBluetooth->setChecked(false);
+  ui->lineBluetoothService->clear();
   ui->sbPort->setValue(Settings::defaultValue(Settings::Core::Port).toInt());
   ui->comboLogLevel->setCurrentIndex(
       static_cast<int>(LogLevel::fromOption(Settings::defaultValue(Settings::Log::Level).toString()))

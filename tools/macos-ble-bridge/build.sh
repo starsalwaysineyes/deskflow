@@ -15,6 +15,7 @@ bundle="$output_dir/Deskflow Bluetooth Bridge.app"
 mkdir -p "$bundle/Contents/MacOS"
 cp "$source_dir/Info.plist" "$bundle/Contents/Info.plist"
 xcrun swiftc -O -target "$(uname -m)-apple-macosx12.0" \
+    "$source_dir/../../src/apps/deskflow-core/BluetoothBridge.swift" \
     "$source_dir/main.swift" -o "$bundle/Contents/MacOS/DeskflowBLEBridge"
 codesign --force --sign - "$bundle"
 printf '%s\n' "$bundle"

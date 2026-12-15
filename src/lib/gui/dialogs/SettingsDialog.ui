@@ -567,6 +567,59 @@
         </layout>
        </item>
        <item>
+        <widget class="QGroupBox" name="groupBluetooth">
+         <property name="title">
+          <string>Use Bluetooth LE</string>
+         </property>
+         <property name="checkable">
+          <bool>true</bool>
+         </property>
+         <property name="checked">
+          <bool>false</bool>
+         </property>
+         <layout class="QVBoxLayout" name="bluetoothLayout">
+          <item>
+           <layout class="QHBoxLayout" name="bluetoothServiceLayout">
+            <item>
+             <widget class="QLabel" name="lblBluetoothService">
+              <property name="text">
+               <string>Service ID</string>
+              </property>
+              <property name="buddy">
+               <cstring>lineBluetoothService</cstring>
+              </property>
+             </widget>
+            </item>
+            <item>
+             <widget class="QLineEdit" name="lineBluetoothService">
+              <property name="placeholderText">
+               <string>Paste the service ID from the server</string>
+              </property>
+             </widget>
+            </item>
+            <item>
+             <widget class="QPushButton" name="btnBluetoothGenerate">
+              <property name="text">
+               <string>Generate ID</string>
+              </property>
+             </widget>
+            </item>
+           </layout>
+          </item>
+          <item>
+           <widget class="QLabel" name="lblBluetoothInstructions">
+            <property name="text">
+             <string>Generate an ID on the server and use it on both Macs. Keep TLS and client verification enabled.</string>
+            </property>
+            <property name="wordWrap">
+             <bool>true</bool>
+            </property>
+           </widget>
+          </item>
+         </layout>
+        </widget>
+       </item>
+       <item>
         <widget class="QGroupBox" name="groupSecurity">
          <property name="sizePolicy">
           <sizepolicy hsizetype="Preferred" vsizetype="Maximum">

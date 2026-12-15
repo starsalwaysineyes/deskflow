@@ -410,13 +410,13 @@ void MainWindow::startCore()
   }
 
   // Invalid client settings
-  if (m_coreProcess.mode() == CoreMode::Client && Settings::value(Settings::Client::RemoteHost).toString().isEmpty()) {
+  if (m_coreProcess.mode() == CoreMode::Client && Settings::clientRemoteHost().isEmpty()) {
     qDebug().noquote() << "skipping core start, undefined remotehost";
     return;
   }
 
   // Save current IP state when server starts
-  if (m_coreProcess.mode() == CoreMode::Server && Settings::value(Settings::Core::Interface).toString().isEmpty()) {
+  if (m_coreProcess.mode() == CoreMode::Server && Settings::networkInterface().isEmpty()) {
     m_serverStartIPs = NetworkMonitor::validAddresses();
     m_serverStartSuggestedIP = m_serverStartIPs.isEmpty() ? "" : m_serverStartIPs.first();
   }
@@ -539,17 +539,18 @@ void MainWindow::updateModeControls()
 
   ui->serverOptions->setVisible(isServer);
   ui->clientOptions->setVisible(isClient);
+  const bool bluetooth = Settings::isBluetoothEnabled();
+  ui->cbHostname->setVisible(!bluetooth);
+  ui->m_pLabelServerName->setVisible(!bluetooth);
   ui->lblNoMode->setVisible(!isServer && !isClient);
   toggleCanRunCore(canRunCore());
 
-  ui->lblIpAddresses->setVisible(
-      (isClient && !Settings::value(Settings::Core::Interface).toString().isEmpty()) || isServer
-  );
+  ui->lblIpAddresses->setVisible((isClient && !Settings::networkInterface().isEmpty()) || isServer);
 
   if (ui->lblIpAddresses->isVisible())
     updateNetworkInfo();
 
-  if (isServer) {
+  if (isServer && !bluetooth) {
     m_networkMonitor->startMonitoring();
   } else {
     m_networkMonitor->stopMonitoring();
@@ -736,7 +737,7 @@ void MainWindow::saveSettings() const
   } else if (ui->rbModeServer->isChecked()) {
     Settings::setValue(Settings::Core::CoreMode, Settings::CoreMode::Server);
   }
-  if (!ui->cbHostname->currentText().isEmpty()) {
+  if (!Settings::isBluetoothEnabled() && !ui->cbHostname->currentText().isEmpty()) {
     Settings::setValue(Settings::Client::RemoteHost, ui->cbHostname->currentText());
   }
   Settings::save();
@@ -818,7 +819,7 @@ void MainWindow::handleConnectionRefused(deskflow::core::ConnectionRefusal reaso
   m_clientErrorVisible = true;
   showAndActivate();
 
-  const auto address = Settings::value(Settings::Client::RemoteHost).toString();
+  const auto address = Settings::isBluetoothEnabled() ? tr("Bluetooth LE") : Settings::clientRemoteHost();
   QMessageBox::warning(
       this, tr("%1 Connection Error").arg(kAppName),
       tr("<p>Failed to connect to the server '%1'.</p>"
@@ -1009,7 +1010,7 @@ void MainWindow::coreConnectionStateChanged(ConnectionState state)
   if (state != ConnectionState::Connected) {
     secureSocket(false);
   } else {
-    if (m_coreProcess.mode() == CoreMode::Client) {
+    if (m_coreProcess.mode() == CoreMode::Client && !Settings::isBluetoothEnabled()) {
       if (const auto host = ui->cbHostname->currentText(); !host.isEmpty()) {
         QStringList recentHosts = Settings::value(Settings::Client::RecentRemoteHosts).toStringList();
         if (recentHosts.isEmpty() || recentHosts.first() != host) {
@@ -1261,6 +1262,8 @@ void MainWindow::toggleCanRunCore(bool enableButtons)
 
 void MainWindow::remoteHostChanged(const QString &newRemoteHost)
 {
+  if (Settings::isBluetoothEnabled())
+    return;
   m_coreProcess.setAddress(newRemoteHost);
   toggleCanRunCore(!newRemoteHost.isEmpty() && ui->rbModeClient->isChecked());
   if (newRemoteHost.isEmpty()) {
@@ -1272,6 +1275,11 @@ void MainWindow::remoteHostChanged(const QString &newRemoteHost)
 
 void MainWindow::updateIpLabel(const QStringList &addresses)
 {
+  if (Settings::isBluetoothEnabled()) {
+    ui->lblIpAddresses->setText(tr("Bluetooth LE"));
+    ui->lblIpAddresses->setToolTip(Settings::value(Settings::Core::BluetoothService).toString());
+    return;
+  }
   const auto mode = m_coreProcess.mode();
   if (mode == CoreMode::None) {
     return;
@@ -1360,5 +1368,5 @@ bool MainWindow::canRunCore() const
   const auto mode = m_coreProcess.mode();
   const bool isServer = mode == Settings::CoreMode::Server;
   const bool isClient = mode == Settings::CoreMode::Client;
-  return ((isServer || isClient) && (isClient && !ui->cbHostname->currentText().isEmpty()) || isServer);
+  return isServer || (isClient && (Settings::isBluetoothEnabled() || !ui->cbHostname->currentText().isEmpty()));
 }

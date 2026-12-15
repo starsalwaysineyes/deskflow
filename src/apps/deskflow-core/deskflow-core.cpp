@@ -13,6 +13,7 @@
 #include "base/Log.h"
 #include "common/Constants.h"
 #include "common/ExitCodes.h"
+#include "common/Settings.h"
 #include "deskflow/ClientApp.h"
 #include "deskflow/ServerApp.h"
 #include "deskflow/ipc/CoreIpcServer.h"
@@ -26,6 +27,38 @@
 #include <QSharedMemory>
 #include <QTextStream>
 #include <QThread>
+
+#ifdef Q_OS_MACOS
+#include <QUuid>
+
+extern "C" bool deskflowStartBluetooth(
+    bool server, const char *service, quint16 port, bool deskflowMode, void (*onFailure)(const char *)
+);
+
+static void bluetoothFailed(const char *reason)
+{
+  LOG_CRIT("%s", reason);
+  App::instance().quit();
+  QCoreApplication::exit(s_exitFailed);
+}
+
+static bool startBluetooth(bool server)
+{
+  const QUuid id(Settings::value(Settings::Core::BluetoothService).toString());
+  const int port = Settings::value(Settings::Core::Port).toInt();
+  if (id.isNull() || port <= 0 || port > 65535) {
+    LOG_CRIT("Bluetooth requires a valid service UUID and loopback port");
+    return false;
+  }
+  if (!Settings::value(Settings::Security::TlsEnabled).toBool() ||
+      (server && !Settings::value(Settings::Security::CheckPeers).toBool())) {
+    LOG_CRIT("Bluetooth requires TLS and peer certificate verification");
+    return false;
+  }
+  LOG_INFO("starting Bluetooth LE transport on loopback port %d", port);
+  return deskflowStartBluetooth(server, id.toByteArray(QUuid::WithoutBraces).constData(), port, true, bluetoothFailed);
+}
+#endif
 
 void qtMessageHandler(QtMsgType type, const QMessageLogContext &context, const QString &message)
 {
@@ -115,6 +148,12 @@ int main(int argc, char **argv)
   }
 
   parser.parse();
+
+#ifdef Q_OS_MACOS
+  // Core Bluetooth and its streams run on the main thread's Cocoa run loop.
+  if (Settings::isBluetoothEnabled() && !startBluetooth(parser.serverMode()))
+    return s_exitConfig;
+#endif
 
   EventQueue events;
   const auto processName = QFileInfo(argv[0]).fileName();

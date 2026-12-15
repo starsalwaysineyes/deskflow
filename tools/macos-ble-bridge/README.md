@@ -1,10 +1,21 @@
-# Experimental macOS Bluetooth bridge
+# Bluetooth LE for Deskflow on two Macs
 
-The bridge relays one Deskflow connection over a Bluetooth Low Energy L2CAP channel. The server Mac advertises a per-pair service UUID and publishes the channel number in a read-only characteristic that requires encryption. Core Bluetooth requires link encryption on the L2CAP channel as well. Deskflow's TLS and certificate checks continue across the tunnel.
+The macOS build of this fork can send keyboard and mouse events between two Macs over an encrypted Bluetooth Low Energy L2CAP channel. Each Mac runs Deskflow. The server shares its keyboard and mouse with one client. The server advertises a service UUID, and the client reads the channel number over an encrypted Bluetooth connection. Deskflow authenticates both Macs using its existing TLS certificates.
 
-## Build and run
+## Use the integrated transport
 
-Build on each Mac with Apple's Command Line Tools and Swift 5.7 or later.
+Build the fork on macOS using the [Deskflow build instructions](../../docs/dev/build.md) and Apple's Swift compiler. Install the resulting app on both Macs.
+
+1. Select the server and client roles and configure the screen layout as usual. Enable Bluetooth on both Macs.
+2. On the server, open **Preferences → Network**, select **Use Bluetooth LE**, and choose **Generate ID**. Copy the service ID and save.
+3. On the client, enable the same option, paste the server's ID and save. Start both sides. Allow Bluetooth access and confirm matching pairing codes if macOS asks. Verify the Deskflow certificate fingerprints when prompted.
+4. To return to LAN, clear **Use Bluetooth LE** on both Macs. Deskflow retains the previous host and network interface.
+
+The service ID selects a peer for discovery. Keep TLS and client certificate verification enabled. In Bluetooth mode, Deskflow uses the configured TCP port on each Mac's loopback interface. The two local ports can differ. The client discovers the service before listening and reconnects automatically after a disconnect. For latency-sensitive use, disable clipboard sharing on the server if another tool already syncs it.
+
+## Use the standalone bridge with an existing Deskflow installation
+
+For a signed Deskflow installation, build the companion app from the same Swift source with Apple's Command Line Tools and Swift 5.7 or later. Run these commands from the repository root.
 
 ```sh
 sh tools/macos-ble-bridge/build.sh /tmp/deskflow-ble
@@ -14,19 +25,19 @@ Run `uuidgen` once and use the same UUID for both commands below. Enable Bluetoo
 
 ```sh
 open -n -a "/tmp/deskflow-ble/Deskflow Bluetooth Bridge.app" \
-  --stderr /tmp/deskflow-ble-server.log --args server SERVICE_UUID
+  --stderr /tmp/deskflow-ble-server.log --args server SERVICE_UUID 24800 --deskflow
 ```
 
 Then start the companion app on the Deskflow client Mac.
 
 ```sh
 open -n -a "/tmp/deskflow-ble/Deskflow Bluetooth Bridge.app" \
-  --stderr /tmp/deskflow-ble-client.log --args client SERVICE_UUID
+  --stderr /tmp/deskflow-ble-client.log --args client SERVICE_UUID 24801 --deskflow
 ```
 
-In Deskflow, leave the server on TCP port `24800`, accessible on its loopback address. On the client, point Deskflow at `127.0.0.1:24801` and keep TLS enabled. If macOS asks to pair the Macs on the first connection, verify the displayed codes and confirm on both Macs. The bridge's optional final argument overrides the server target port or client listening port, respectively. Return the Deskflow client to its previous address to switch back. Stop each helper with Activity Monitor or terminate its `DeskflowBLEBridge` process to remove its temporary listener and advertisement.
+In Deskflow, keep the server on TCP port `24800`, accessible on its loopback address. Once the client log shows `Listening on 127.0.0.1:24801`, point the client at `127.0.0.1:24801` and reconnect. Keep TLS and certificate verification enabled. To switch back, reconnect to the previous LAN address. Stop the standalone helpers before using the integrated mode.
 
-The client helper binds only to `127.0.0.1`. The service UUID selects the experiment's peer during discovery. Keep Deskflow's certificate fingerprints configured for peer identity.
+The optional port selects the server's local destination or the client's loopback listener. The `--deskflow` flag starts Bluetooth discovery at launch, requests low connection latency and batches small writes during bursts. Without it, discovery starts on the first TCP connection.
 
 ## Measure latency without changing Deskflow
 

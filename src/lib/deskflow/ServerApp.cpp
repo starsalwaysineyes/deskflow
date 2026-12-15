@@ -63,7 +63,7 @@ ServerApp::ServerApp(IEventQueue *events, const QString &processName) : App(even
 
 void ServerApp::parseArgs()
 {
-  if (const auto address = Settings::value(Settings::Core::Interface).toString(); !address.isEmpty()) {
+  if (const auto address = Settings::networkInterface(); !address.isEmpty()) {
     *m_deskflowAddress = NetworkAddress(address.toStdString(), Settings::value(Settings::Core::Port).toInt());
   } else {
     *m_deskflowAddress = NetworkAddress(Settings::value(Settings::Core::Port).toInt());
