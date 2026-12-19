@@ -8,7 +8,7 @@ if [ "$#" -ne 1 ]; then
 fi
 source_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 mkdir -p "$1"
-xcrun swiftc -O -target "$(uname -m)-apple-macosx12.0" \
-    "$source_dir/StreamWindow.swift" "$source_dir/Session.swift" \
+xcrun swiftc -O -warnings-as-errors -target "$(uname -m)-apple-macosx12.0" \
+    "$source_dir/StreamWindow.swift" "$source_dir/Crypto.swift" "$source_dir/Session.swift" \
     "$source_dir/Relay.swift" "$source_dir/main.swift" -o "$1/DeskflowDualPath"
 codesign --force --sign - "$1/DeskflowDualPath"

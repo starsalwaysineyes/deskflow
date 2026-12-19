@@ -14,7 +14,7 @@ private func discoveryName(_ service: CBUUID) -> String {
 }
 
 private func log(_ message: String) {
-    FileHandle.standardError.write(Data((message + "\n").utf8))
+    try? FileHandle.standardError.write(contentsOf: Data((message + "\n").utf8))
 }
 
 private var onFailure: (@convention(c) (UnsafePointer<CChar>) -> Void)?
@@ -31,17 +31,22 @@ private func failTransport(_ reason: String) {
 private func tcpParameters() -> NWParameters {
     let options = NWProtocolTCP.Options()
     options.noDelay = true
-    return NWParameters(tls: nil, tcp: options)
+    let parameters = NWParameters(tls: nil, tcp: options)
+    parameters.serviceClass = .interactiveVideo
+    return parameters
 }
 
 // Bluetooth callbacks, network callbacks, and stream delegates all run on the main thread.
 private final class Tunnel: NSObject, StreamDelegate {
     private let channel: CBL2CAPChannel
+    private let inputStream: InputStream
+    private let outputStream: OutputStream
     private let connection: NWConnection
     private let onClose: () -> Void
     private let batchSmallWrites: Bool
     private var pendingBluetoothWrite = Data()
     private var bluetoothWriteOffset = 0
+    private var readBuffer = [UInt8](repeating: 0, count: chunkSize)
     private var receivingTCP = false
     private var sendingTCP = false
     private var tcpEnded = false
@@ -49,8 +54,11 @@ private final class Tunnel: NSObject, StreamDelegate {
     private var tcpReady = false
     private var closed = false
 
-    init(channel: CBL2CAPChannel, connection: NWConnection, batchSmallWrites: Bool = false, onClose: @escaping () -> Void) {
+    init?(channel: CBL2CAPChannel, connection: NWConnection, batchSmallWrites: Bool = false, onClose: @escaping () -> Void) {
+        guard let input = channel.inputStream, let output = channel.outputStream else { return nil }
         self.channel = channel
+        self.inputStream = input
+        self.outputStream = output
         self.connection = connection
         self.batchSmallWrites = batchSmallWrites
         self.onClose = onClose
@@ -58,7 +66,7 @@ private final class Tunnel: NSObject, StreamDelegate {
     }
 
     func start() {
-        for stream: Stream in [channel.inputStream, channel.outputStream] {
+        for stream: Stream in [inputStream, outputStream] {
             stream.delegate = self
             stream.schedule(in: .main, forMode: .default)
             stream.open()
@@ -87,7 +95,7 @@ private final class Tunnel: NSObject, StreamDelegate {
         log(reason)
         connection.stateUpdateHandler = nil
         connection.cancel()
-        for stream: Stream in [channel.inputStream, channel.outputStream] {
+        for stream: Stream in [inputStream, outputStream] {
             stream.delegate = nil
             stream.remove(from: .main, forMode: .default)
             stream.close()
@@ -104,7 +112,7 @@ private final class Tunnel: NSObject, StreamDelegate {
             pumpToTCP()
         case .errorOccurred:
             stop("Bluetooth stream error: \(String(describing: stream.streamError))")
-        case .endEncountered where stream === channel.inputStream:
+        case .endEncountered where stream === inputStream:
             bluetoothEnded = true
             pumpToTCP()
         case .endEncountered:
@@ -116,7 +124,7 @@ private final class Tunnel: NSObject, StreamDelegate {
 
     private func pumpToBluetooth() {
         guard !closed, tcpReady else { return }
-        let output = channel.outputStream!
+        let output = outputStream
         while bluetoothWriteOffset < pendingBluetoothWrite.count {
             guard output.hasSpaceAvailable else { return }
             let count = pendingBluetoothWrite.withUnsafeBytes { bytes in
@@ -131,7 +139,7 @@ private final class Tunnel: NSObject, StreamDelegate {
             bluetoothWriteOffset += count
         }
         let shouldBatch = batchSmallWrites && (1..<256).contains(pendingBluetoothWrite.count)
-        pendingBluetoothWrite = Data()
+        pendingBluetoothWrite.removeAll(keepingCapacity: true)
         bluetoothWriteOffset = 0
         if tcpEnded {
             stop("Loopback TCP reached EOF")
@@ -159,7 +167,12 @@ private final class Tunnel: NSObject, StreamDelegate {
                 self.stop("Loopback TCP read failed: \(error)")
                 return
             }
-            self.pendingBluetoothWrite = data ?? Data()
+            if let data {
+                self.pendingBluetoothWrite.removeAll(keepingCapacity: true)
+                self.pendingBluetoothWrite.append(data)
+            } else {
+                self.pendingBluetoothWrite.removeAll(keepingCapacity: true)
+            }
             self.tcpEnded = complete
             self.pumpToBluetooth()
         }
@@ -167,19 +180,18 @@ private final class Tunnel: NSObject, StreamDelegate {
 
     private func pumpToTCP() {
         guard !closed, tcpReady, !sendingTCP else { return }
-        let input = channel.inputStream!
+        let input = inputStream
         guard input.hasBytesAvailable else {
             if bluetoothEnded { stop("Bluetooth input reached EOF") }
             return
         }
-        var buffer = [UInt8](repeating: 0, count: chunkSize)
-        let count = input.read(&buffer, maxLength: chunkSize)
+        let count = input.read(&readBuffer, maxLength: chunkSize)
         guard count > 0 else {
             stop(count == 0 ? "Bluetooth input reached EOF" : "Bluetooth read failed: \(String(describing: input.streamError))")
             return
         }
         sendingTCP = true
-        connection.send(content: Data(buffer.prefix(count)), completion: .contentProcessed { [weak self] error in
+        connection.send(content: Data(readBuffer.prefix(count)), completion: .contentProcessed { [weak self] error in
             guard let self, !self.closed else { return }
             self.sendingTCP = false
             if let error {
@@ -195,13 +207,15 @@ private final class Server: NSObject, CBPeripheralManagerDelegate {
     private let serviceID: CBUUID
     private let targetPort: NWEndpoint.Port
     private let deskflowMode: Bool
+    private let batchSmallWrites: Bool
     private var manager: CBPeripheralManager!
     private var tunnel: Tunnel?
 
-    init(serviceID: CBUUID, targetPort: NWEndpoint.Port, deskflowMode: Bool) {
+    init(serviceID: CBUUID, targetPort: NWEndpoint.Port, deskflowMode: Bool, batchSmallWrites: Bool) {
         self.serviceID = serviceID
         self.targetPort = targetPort
         self.deskflowMode = deskflowMode
+        self.batchSmallWrites = batchSmallWrites
         super.init()
         manager = CBPeripheralManager(delegate: self, queue: .main)
     }
@@ -258,19 +272,25 @@ private final class Server: NSObject, CBPeripheralManagerDelegate {
             return
         }
         guard tunnel == nil else {
-            channel.inputStream.close()
-            channel.outputStream.close()
+            channel.inputStream?.close()
+            channel.outputStream?.close()
             return
         }
         if deskflowMode, let central = channel.peer as? CBCentral {
             peripheral.setDesiredConnectionLatency(.low, for: central)
         }
-        log("Accepted encrypted L2CAP channel")
+        log("Accepted encrypted L2CAP channel (lowLatency=\(deskflowMode), batchSmallWrites=\(batchSmallWrites))")
         let connection = NWConnection(host: loopback, port: targetPort, using: tcpParameters())
-        tunnel = Tunnel(channel: channel, connection: connection, batchSmallWrites: deskflowMode) { [weak self] in
+        guard let created = Tunnel(channel: channel, connection: connection, batchSmallWrites: batchSmallWrites, onClose: { [weak self] in
             self?.tunnel = nil
+        }) else {
+            connection.cancel()
+            channel.inputStream?.close()
+            channel.outputStream?.close()
+            return
         }
-        tunnel?.start()
+        tunnel = created
+        created.start()
     }
 }
 
@@ -320,7 +340,28 @@ private final class Client: NSObject, CBCentralManagerDelegate, CBPeripheralDele
             connection.cancel()
             return
         }
+        if !deskflowMode && [.poweredOff, .unauthorized, .unsupported].contains(manager.state) {
+            connection.cancel()
+            return
+        }
         pending = connection
+        connection.stateUpdateHandler = { [weak self, weak connection] state in
+            guard let self, let connection, self.pending === connection else { return }
+            switch state {
+            case .cancelled, .failed:
+                self.pending = nil
+                connection.stateUpdateHandler = nil
+                if !self.deskflowMode {
+                    self.deadline?.cancel()
+                    self.deadline = nil
+                    if self.manager.state == .poweredOn && self.manager.isScanning {
+                        self.manager.stopScan()
+                    }
+                }
+            default:
+                break
+            }
+        }
         if psm != nil {
             openChannel()
         } else {
@@ -468,8 +509,8 @@ private final class Client: NSObject, CBCentralManagerDelegate, CBPeripheralDele
 
     func peripheral(_ peripheral: CBPeripheral, didOpen channel: CBL2CAPChannel?, error: Error?) {
         guard peer === peripheral, let connection = pending else {
-            channel?.inputStream.close()
-            channel?.outputStream.close()
+            channel?.inputStream?.close()
+            channel?.outputStream?.close()
             return
         }
         guard error == nil, let channel else {
@@ -480,7 +521,8 @@ private final class Client: NSObject, CBCentralManagerDelegate, CBPeripheralDele
         deadline?.cancel()
         deadline = nil
         pending = nil
-        tunnel = Tunnel(channel: channel, connection: connection) { [weak self] in
+        connection.stateUpdateHandler = nil
+        guard let created = Tunnel(channel: channel, connection: connection, onClose: { [weak self] in
             guard let self else { return }
             self.tunnel = nil
             if self.deskflowMode, self.psm != nil, self.peer?.state == .connected {
@@ -488,8 +530,14 @@ private final class Client: NSObject, CBCentralManagerDelegate, CBPeripheralDele
             } else {
                 self.reset("Bluetooth channel closed")
             }
+        }) else {
+            connection.cancel()
+            channel.inputStream?.close()
+            channel.outputStream?.close()
+            return
         }
-        tunnel?.start()
+        tunnel = created
+        created.start()
     }
 }
 
@@ -497,11 +545,10 @@ private final class Client: NSObject, CBCentralManagerDelegate, CBPeripheralDele
 // bridge uses the same transport with a Foundation run loop.
 private var activeBridge: AnyObject?
 
-@_cdecl("deskflowStartBluetooth")
-public func startBluetooth(_ server: Bool, _ service: UnsafePointer<CChar>, _ portNumber: UInt16,
-                           _ deskflowMode: Bool,
-                           _ failure: (@convention(c) (UnsafePointer<CChar>) -> Void)? = nil) -> Bool {
-    guard let uuid = UUID(uuidString: String(cString: service)),
+private func startBluetoothInternal(_ server: Bool, _ service: String, _ portNumber: UInt16,
+                                    _ deskflowMode: Bool, batchSmallWrites: Bool,
+                                    _ failure: (@convention(c) (UnsafePointer<CChar>) -> Void)?) -> Bool {
+    guard let uuid = UUID(uuidString: service),
           portNumber > 0, let port = NWEndpoint.Port(rawValue: portNumber), activeBridge == nil else {
         return false
     }
@@ -509,7 +556,8 @@ public func startBluetooth(_ server: Bool, _ service: UnsafePointer<CChar>, _ po
     let id = CBUUID(string: uuid.uuidString)
     do {
         if server {
-            activeBridge = Server(serviceID: id, targetPort: port, deskflowMode: deskflowMode)
+            activeBridge = Server(serviceID: id, targetPort: port, deskflowMode: deskflowMode,
+                                  batchSmallWrites: batchSmallWrites)
         } else {
             activeBridge = try Client(serviceID: id, listenPort: port, deskflowMode: deskflowMode)
         }
@@ -518,4 +566,17 @@ public func startBluetooth(_ server: Bool, _ service: UnsafePointer<CChar>, _ po
         log("Cannot start Bluetooth transport: \(error)")
         return false
     }
+}
+
+public func startBluetoothBridge(_ server: Bool, _ service: String, _ portNumber: UInt16,
+                                 _ deskflowMode: Bool, batchSmallWrites: Bool) -> Bool {
+    startBluetoothInternal(server, service, portNumber, deskflowMode, batchSmallWrites: batchSmallWrites, nil)
+}
+
+@_cdecl("deskflowStartBluetooth")
+public func startBluetooth(_ server: Bool, _ service: UnsafePointer<CChar>, _ portNumber: UInt16,
+                           _ deskflowMode: Bool,
+                           _ failure: (@convention(c) (UnsafePointer<CChar>) -> Void)? = nil) -> Bool {
+    startBluetoothInternal(server, String(cString: service), portNumber, deskflowMode,
+                           batchSmallWrites: deskflowMode, failure)
 }

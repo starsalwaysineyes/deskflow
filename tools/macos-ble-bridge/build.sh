@@ -13,9 +13,10 @@ mkdir -p "$1"
 output_dir=$(CDPATH='' cd -- "$1" && pwd)
 bundle="$output_dir/Deskflow Bluetooth Bridge.app"
 mkdir -p "$bundle/Contents/MacOS"
-cp "$source_dir/Info.plist" "$bundle/Contents/Info.plist"
-xcrun swiftc -O -target "$(uname -m)-apple-macosx12.0" \
+cp -X "$source_dir/Info.plist" "$bundle/Contents/Info.plist"
+xcrun swiftc -O -warnings-as-errors -target "$(uname -m)-apple-macosx12.0" \
     "$source_dir/../../src/apps/deskflow-core/BluetoothBridge.swift" \
     "$source_dir/main.swift" -o "$bundle/Contents/MacOS/DeskflowBLEBridge"
+xattr -cr "$bundle"
 codesign --force --sign - "$bundle"
 printf '%s\n' "$bundle"

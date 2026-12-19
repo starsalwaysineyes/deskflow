@@ -39,7 +39,7 @@ open -n -a "/tmp/deskflow-ble/Deskflow Bluetooth Bridge.app" \
 
 In Deskflow, keep the server on TCP port `24800`, accessible on its loopback address. Once the client log shows `Listening on 127.0.0.1:24801`, point the client at `127.0.0.1:24801` and reconnect. Keep TLS and certificate verification enabled. To switch back, reconnect to the previous LAN address. Stop the standalone helpers before using the integrated mode.
 
-The optional port selects the server's local destination or the client's loopback listener. The `--deskflow` flag starts Bluetooth discovery at launch, requests low connection latency and batches small writes during bursts. Without it, discovery starts on the first TCP connection.
+The optional port selects the server's local destination or the client's loopback listener. The `--deskflow` flag starts Bluetooth discovery at launch, requests low connection latency and batches small writes during bursts. Without it, discovery starts on the first TCP connection. Pass `--no-batch` together with `--deskflow` when pairing the bridge with `DeskflowDualPath` so the bridge keeps low BLE connection latency without stacking a second batch timer on top of the dual-path scheduler.
 
 ## Measure latency without changing Deskflow
 

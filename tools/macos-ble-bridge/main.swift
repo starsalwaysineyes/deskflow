@@ -3,20 +3,29 @@
 
 import Foundation
 
-var args = CommandLine.arguments
-let deskflowMode = args.last == "--deskflow"
-if deskflowMode { args.removeLast() }
-guard (3...4).contains(args.count), ["server", "client"].contains(args[1]), let id = UUID(uuidString: args[2]) else {
-    fputs("Usage: DeskflowBLEBridge server|client <service-uuid> [loopback-port] [--deskflow]\n", stderr)
+var positional: [String] = []
+var deskflowMode = false
+var noBatch = false
+for arg in CommandLine.arguments.dropFirst() {
+    switch arg {
+    case "--deskflow": deskflowMode = true
+    case "--no-batch": noBatch = true
+    default: positional.append(arg)
+    }
+}
+guard (2...3).contains(positional.count), ["server", "client"].contains(positional[0]), let id = UUID(uuidString: positional[1]) else {
+    fputs("Usage: DeskflowBLEBridge server|client <service-uuid> [loopback-port] [--deskflow] [--no-batch]\n", stderr)
     exit(EXIT_FAILURE)
 }
-let mode = args[1]
+let mode = positional[0]
 let defaultPort = mode == "server" ? "24800" : "24801"
-guard let port = UInt16(args.count == 4 ? args[3] : defaultPort), port > 0 else {
+guard let port = UInt16(positional.count == 3 ? positional[2] : defaultPort), port > 0 else {
     fputs("The loopback port must be between 1 and 65535.\n", stderr)
     exit(EXIT_FAILURE)
 }
-guard startBluetooth(mode == "server", id.uuidString, port, deskflowMode) else {
+signal(SIGPIPE, SIG_IGN)
+let batchSmallWrites = deskflowMode && !noBatch
+guard startBluetoothBridge(mode == "server", id.uuidString, port, deskflowMode, batchSmallWrites: batchSmallWrites) else {
     exit(EXIT_FAILURE)
 }
 RunLoop.main.run()
