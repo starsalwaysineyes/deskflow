@@ -317,7 +317,7 @@ final class Relay {
             }
         }
 
-        let timeoutSec: Double = (!config.server && transport == .wifiUDP && config.tuning.wifiMode == .auto) ? 0.5 : 5.0
+        let timeoutSec: Double = (!config.server && transport == .wifiUDP && config.tuning.wifiMode == .auto) ? 1.2 : 5.0
         let timeout = DispatchWorkItem { [weak self, weak hs] in
             if let hs { self?.failHandshake(hs, allowFallback: true) }
         }
