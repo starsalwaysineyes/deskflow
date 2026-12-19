@@ -324,7 +324,7 @@ final class DualTransport: NSObject {
         }
     }
 
-    private func sendHello(on lane: Lane, echoSalt: Data) {
+    private func sendHello(on lane: Lane, echoSalt: Data, replyConn: NWConnection? = nil) {
         let bounds = queryLocalScreen?() ?? .defaultBounds
         let epoch = queryCurrentEpoch?() ?? 0
         let msg = PeerMessage.hello(
@@ -339,7 +339,7 @@ final class DualTransport: NSObject {
         guard seq > 0 else { return }
         let frame = helloCrypto.sealHello(msg, senderSide: config.side, lane: lane, helloSeq: seq)
         if lane == .wifi {
-            sendWiFiRaw(frame)
+            sendWiFiRaw(frame, fallbackConn: replyConn)
         } else {
             sendBLERaw(frame, isDropEligible: false)
         }
@@ -478,7 +478,7 @@ final class DualTransport: NSObject {
                 return
             }
             if let data, !data.isEmpty {
-                let authOK = self.handleInboundFrame(data, lane: .wifi)
+                let authOK = self.handleInboundFrame(data, lane: .wifi, inboundConn: isInbound ? conn : nil)
                 if authOK && isInbound {
                     self.promoteInboundUDP(conn)
                 }
@@ -494,16 +494,20 @@ final class DualTransport: NSObject {
         sendWiFiRaw(frame)
     }
 
-    private func sendWiFiRaw(_ frame: Data) {
-        guard let out = udpOutbound, out.state == .ready else { return }
-        wifiTxPackets += 1
-        out.send(content: frame, completion: .idempotent)
+    private func sendWiFiRaw(_ frame: Data, fallbackConn: NWConnection? = nil) {
+        if let out = udpOutbound, out.state == .ready {
+            wifiTxPackets += 1
+            out.send(content: frame, completion: .idempotent)
+        } else if let target = fallbackConn ?? udpVerifiedConn, target.state == .ready {
+            wifiTxPackets += 1
+            target.send(content: frame, completion: .idempotent)
+        }
     }
 
     // MARK: - Inbound Authenticated Packet Handling (Both Lanes)
 
     @discardableResult
-    private func handleInboundFrame(_ raw: Data, lane: Lane) -> Bool {
+    private func handleInboundFrame(_ raw: Data, lane: Lane, inboundConn: NWConnection? = nil) -> Bool {
         guard let kind = PeerCrypto.peekKind(raw) else { return false }
         let nowNs = peerNowNs()
 
@@ -520,7 +524,8 @@ final class DualTransport: NSObject {
                 peerEpoch: peerEpoch,
                 pingTs: pingTs,
                 lane: lane,
-                nowNs: nowNs
+                nowNs: nowNs,
+                inboundConn: inboundConn
             )
         }
 
@@ -562,7 +567,8 @@ final class DualTransport: NSObject {
 
     private func handleVerifiedHello(senderSalt: Data, echoedSalt: Data, helloSeq: UInt64,
                                      screenW w: UInt16, screenH h: UInt16, peerEpoch: UInt64,
-                                     pingTs: UInt64, lane: Lane, nowNs: UInt64) -> Bool {
+                                     pingTs: UInt64, lane: Lane, nowNs: UInt64,
+                                     inboundConn: NWConnection? = nil) -> Bool {
         // Reject any retired salt from an earlier replaced session (blocks cross-boot replay DoS!).
         guard !retiredPeerSalts.contains(senderSalt) else { return false }
 
@@ -621,7 +627,7 @@ final class DualTransport: NSObject {
             let bounds = (w >= 320 && h >= 200) ? ScreenBounds(originX: 0, originY: 0, width: Double(w), height: Double(h)) : nil
             peerLog("Peer \(peerSide) mutually authenticated via \(lane) (screen=\(w)x\(h))")
             // Echo back once more so peer also confirms if it hasn't yet.
-            sendHello(on: lane, echoSalt: senderSalt)
+            sendHello(on: lane, echoSalt: senderSalt, replyConn: inboundConn)
             onPeerPresenceChanged?(true, bounds, peerEpoch)
             return true
         }
@@ -633,7 +639,7 @@ final class DualTransport: NSObject {
             pendingHelloReplay.reset()
         }
         guard pendingHelloReplay.accept(helloSeq) else { return false }
-        sendHello(on: lane, echoSalt: senderSalt)
+        sendHello(on: lane, echoSalt: senderSalt, replyConn: inboundConn)
         return true
     }
 
