@@ -310,8 +310,15 @@ final class Relay {
             switch state {
             case .ready:
                 self.onHandshakeReady(hs)
-            case .failed, .waiting, .cancelled:
-                self.failHandshake(hs, allowFallback: true)
+            case .failed(let error):
+                self.failHandshake(hs, allowFallback: true, reason: "\(error)")
+            case .cancelled:
+                self.failHandshake(hs, allowFallback: true, reason: "cancelled")
+            case .waiting(let error):
+                // UDP may briefly enter .waiting during cold mDNS resolution; let timeoutSec decide.
+                if !hs.transport.isDatagram {
+                    self.failHandshake(hs, allowFallback: true, reason: "\(error)")
+                }
             default:
                 break
             }
@@ -319,7 +326,7 @@ final class Relay {
 
         let timeoutSec: Double = (!config.server && transport == .wifiUDP && config.tuning.wifiMode == .auto) ? 1.2 : 5.0
         let timeout = DispatchWorkItem { [weak self, weak hs] in
-            if let hs { self?.failHandshake(hs, allowFallback: true) }
+            if let hs { self?.failHandshake(hs, allowFallback: true, reason: "timeout") }
         }
         hs.timeoutWork = timeout
         DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSec, execute: timeout)
@@ -650,7 +657,7 @@ final class Relay {
         pending.removeValue(forKey: ObjectIdentifier(hs.connection))
     }
 
-    private func failHandshake(_ hs: PendingHandshake, allowFallback: Bool) {
+    private func failHandshake(_ hs: PendingHandshake, allowFallback: Bool, reason: String = "") {
         let token = ObjectIdentifier(hs.connection)
         guard pending.removeValue(forKey: token) != nil else { return }
         hs.cancelTimers()
@@ -662,9 +669,15 @@ final class Relay {
         // Seamless automatic UDP -> TCP fallback when UDP is blocked or unreachable.
         if allowFallback && hs.transport == .wifiUDP && config.tuning.wifiMode == .auto {
             preferWiFiTCP = true
-            log("Wi-Fi UDP unavailable, falling back to Wi-Fi TCP")
+            let detail = reason.isEmpty ? "" : " (\(reason))"
+            log("Wi-Fi UDP unavailable\(detail), falling back to Wi-Fi TCP")
             startClientDial(.wifiTCP, for: current)
             return
+        }
+
+        // If TCP fallback also failed (e.g. server was still restarting), retry UDP next round.
+        if hs.transport == .wifiTCP && config.tuning.wifiMode == .auto {
+            preferWiFiTCP = false
         }
 
         dialing.remove(hs.transport.path)
