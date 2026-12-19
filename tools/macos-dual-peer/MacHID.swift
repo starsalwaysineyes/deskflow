@@ -1,0 +1,380 @@
+// SPDX-FileCopyrightText: 2026 starsalwaysineyes
+// SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-OpenSSL-Exception
+
+import ApplicationServices
+import CoreGraphics
+import Foundation
+
+/// Unique tag stamped on every synthetic CGEvent injected by DeskflowPeer so our
+/// CGEventTap cleanly distinguishes injected remote events from real physical HID
+/// input with zero loopback or infinite ping-pong.
+private let kInjectedEventMagic: Int64 = 0x4446_5045_4552_0001
+
+/// Dynamic lookup for macOS private cursor-in-background helper (same idiom as Deskflow OSXComputer.mm).
+private enum BackgroundCursor {
+    typealias DefaultConnFn = @convention(c) () -> UInt32
+    typealias SetPropFn = @convention(c) (UInt32, UInt32, CFString, CFTypeRef) -> Int32
+
+    private static let handle = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY)
+    private static let defaultConn: DefaultConnFn? = handle.flatMap { dlsym($0, "_CGSDefaultConnection") }
+        .map { unsafeBitCast($0, to: DefaultConnFn.self) }
+    private static let setProp: SetPropFn? = handle.flatMap { dlsym($0, "CGSSetConnectionProperty") }
+        .map { unsafeBitCast($0, to: SetPropFn.self) }
+
+    static func enableInBackground() {
+        guard let connFn = defaultConn, let propFn = setProp else { return }
+        let cid = connFn()
+        _ = propFn(cid, cid, "SetsCursorInBackground" as CFString, kCFBooleanTrue)
+    }
+}
+
+/// Captures local physical HID events via `CGEventTap` and injects remote events via `CGEventPost`.
+final class MacHID {
+    private let controller: PeerController
+    private let eventSource: CGEventSource?
+    private var eventTap: CFMachPort?
+    private var runLoopSource: CFRunLoopSource?
+    private var cursorHidden = false
+    private var mouseDissociated = false
+    private var displayCallbackRegistered = false
+
+    init(controller: PeerController) {
+        self.controller = controller
+        // CRITICAL: Configure localEventsSuppressionInterval = 0 on our CGEventSource so
+        // injected mouse moves/warps NEVER trigger macOS's default 250ms local-input freeze,
+        // keeping instant physical trackpad/keyboard reclaim responsive at 120–240 Hz!
+        let src = CGEventSource(stateID: .hidSystemState)
+        src?.localEventsSuppressionInterval = 0.0
+        self.eventSource = src
+    }
+
+    deinit {
+        stop()
+    }
+
+    /// Computes the union bounding box across all active displays so multi-monitor
+    /// arrangements only cross into the peer Mac at the true outer desktop edge.
+    static func desktopBounds() -> ScreenBounds {
+        var displayCount: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &displayCount) == .success, displayCount > 0 else {
+            let b = CGDisplayBounds(CGMainDisplayID())
+            return ScreenBounds(originX: Double(b.origin.x), originY: Double(b.origin.y),
+                                width: max(320, Double(b.width)), height: max(200, Double(b.height)))
+        }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(displayCount))
+        guard CGGetActiveDisplayList(displayCount, &ids, &displayCount) == .success else {
+            let b = CGDisplayBounds(CGMainDisplayID())
+            return ScreenBounds(originX: Double(b.origin.x), originY: Double(b.origin.y),
+                                width: max(320, Double(b.width)), height: max(200, Double(b.height)))
+        }
+        var unionRect = CGDisplayBounds(ids[0])
+        for id in ids.dropFirst() {
+            unionRect = unionRect.union(CGDisplayBounds(id))
+        }
+        return ScreenBounds(
+            originX: Double(unionRect.origin.x),
+            originY: Double(unionRect.origin.y),
+            width: max(320, Double(unionRect.width)),
+            height: max(200, Double(unionRect.height))
+        )
+    }
+
+    func refreshDisplayBounds() {
+        controller.localScreen = Self.desktopBounds()
+    }
+
+    func start() -> Bool {
+        guard AXIsProcessTrusted() else {
+            peerLog("Accessibility permission required: System Settings > Privacy & Security > Accessibility -> enable Deskflow Peer.")
+            return false
+        }
+        refreshDisplayBounds()
+
+        let events: [CGEventType] = [
+            .mouseMoved,
+            .leftMouseDown, .leftMouseUp, .leftMouseDragged,
+            .rightMouseDown, .rightMouseUp, .rightMouseDragged,
+            .otherMouseDown, .otherMouseUp, .otherMouseDragged,
+            .scrollWheel,
+            .keyDown, .keyUp, .flagsChanged,
+        ]
+        var mask: CGEventMask = 0
+        for e in events { mask |= (1 << e.rawValue) }
+
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        guard let tap = CGEvent.tapCreate(
+            tap: .cghidEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: { _, type, event, userInfo in
+                guard let userInfo else { return Unmanaged.passUnretained(event) }
+                let hid = Unmanaged<MacHID>.fromOpaque(userInfo).takeUnretainedValue()
+                return hid.handleTapEvent(type: type, event: event)
+            },
+            userInfo: selfPtr
+        ) else {
+            peerLog("Failed to create CGEventTap (verify Accessibility / Input Monitoring permissions).")
+            return false
+        }
+
+        eventTap = tap
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        runLoopSource = source
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+
+        if CGDisplayRegisterReconfigurationCallback(Self.displayReconfigCallback, selfPtr) == .success {
+            displayCallbackRegistered = true
+        }
+
+        let b = controller.localScreen
+        peerLog("CGEventTap active (desktop \(Int(b.width))x\(Int(b.height)) @(\(Int(b.originX)),\(Int(b.originY))); emergency release: Ctrl+Opt+Cmd+Esc)")
+        return true
+    }
+
+    private static let displayReconfigCallback: CGDisplayReconfigurationCallBack = { _, flags, userInfo in
+        guard !flags.contains(.beginConfigurationFlag), let userInfo else { return }
+        let hid = Unmanaged<MacHID>.fromOpaque(userInfo).takeUnretainedValue()
+        DispatchQueue.main.async { [weak hid] in
+            hid?.refreshDisplayBounds()
+        }
+    }
+
+    func stop() {
+        restoreCursorAndMouse()
+        if displayCallbackRegistered {
+            let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+            CGDisplayRemoveReconfigurationCallback(Self.displayReconfigCallback, selfPtr)
+            displayCallbackRegistered = false
+        }
+        if let tap = eventTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+        }
+        if let source = runLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+        }
+        runLoopSource = nil
+        eventTap = nil
+    }
+
+    func restoreCursorAndMouse() {
+        if mouseDissociated {
+            CGAssociateMouseAndMouseCursorPosition(1)
+            mouseDissociated = false
+        }
+        if cursorHidden {
+            BackgroundCursor.enableInBackground()
+            CGDisplayShowCursor(CGMainDisplayID())
+            cursorHidden = false
+        }
+    }
+
+    // MARK: - HostAction Execution
+
+    func perform(_ action: HostAction) {
+        switch action {
+        case .captureLocalCursor(let hide):
+            let bounds = CGDisplayBounds(CGMainDisplayID())
+            let anchor = CGPoint(x: bounds.midX, y: bounds.midY)
+            CGWarpMouseCursorPosition(anchor)
+            CGAssociateMouseAndMouseCursorPosition(0)
+            mouseDissociated = true
+            if hide && !cursorHidden {
+                BackgroundCursor.enableInBackground()
+                CGDisplayHideCursor(CGMainDisplayID())
+                cursorHidden = true
+            }
+
+        case .releaseLocalCursor(let warpX, let warpY):
+            CGWarpMouseCursorPosition(CGPoint(x: warpX, y: warpY))
+            if mouseDissociated {
+                CGAssociateMouseAndMouseCursorPosition(1)
+                mouseDissociated = false
+            }
+            if cursorHidden {
+                BackgroundCursor.enableInBackground()
+                CGDisplayShowCursor(CGMainDisplayID())
+                cursorHidden = false
+            }
+
+        case .injectMouseMove(let x, let y, let buttonsMask, let flags):
+            let pos = CGPoint(x: x, y: y)
+            let type: CGEventType
+            let btn: CGMouseButton
+            if (buttonsMask & (1 << MouseButton.left.rawValue)) != 0 {
+                type = .leftMouseDragged; btn = .left
+            } else if (buttonsMask & (1 << MouseButton.right.rawValue)) != 0 {
+                type = .rightMouseDragged; btn = .right
+            } else if (buttonsMask & (1 << MouseButton.other.rawValue)) != 0 {
+                type = .otherMouseDragged; btn = .center
+            } else {
+                type = .mouseMoved; btn = .left
+            }
+            if let ev = CGEvent(mouseEventSource: eventSource, mouseType: type, mouseCursorPosition: pos, mouseButton: btn) {
+                ev.flags = CGEventFlags(rawValue: flags & kStandardModifierFlagsMask)
+                ev.setIntegerValueField(.eventSourceUserData, value: kInjectedEventMagic)
+                ev.post(tap: .cghidEventTap)
+            }
+
+        case .injectMouseButton(let button, let isDown, let clickCount, let x, let y, let flags):
+            let pos = CGPoint(x: x, y: y)
+            let (type, cgBtn): (CGEventType, CGMouseButton)
+            switch button {
+            case .left: (type, cgBtn) = (isDown ? .leftMouseDown : .leftMouseUp, .left)
+            case .right: (type, cgBtn) = (isDown ? .rightMouseDown : .rightMouseUp, .right)
+            case .other: (type, cgBtn) = (isDown ? .otherMouseDown : .otherMouseUp, .center)
+            }
+            if let ev = CGEvent(mouseEventSource: eventSource, mouseType: type, mouseCursorPosition: pos, mouseButton: cgBtn) {
+                ev.flags = CGEventFlags(rawValue: flags & kStandardModifierFlagsMask)
+                ev.setIntegerValueField(.mouseEventClickState, value: Int64(max(1, clickCount)))
+                ev.setIntegerValueField(.eventSourceUserData, value: kInjectedEventMagic)
+                ev.post(tap: .cghidEventTap)
+            }
+
+        case .injectScroll(let isContinuous, let dx, let dy, let sp, let mp, let flags):
+            let units: CGScrollEventUnit = isContinuous ? .pixel : .line
+            if let ev = CGEvent(scrollWheelEvent2Source: eventSource, units: units, wheelCount: 2,
+                                wheel1: Int32(dy), wheel2: Int32(dx), wheel3: 0) {
+                ev.setIntegerValueField(.scrollWheelEventIsContinuous, value: isContinuous ? 1 : 0)
+                if isContinuous {
+                    ev.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: Int64(dy))
+                    ev.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: Int64(dx))
+                }
+                ev.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(sp))
+                ev.setIntegerValueField(.scrollWheelEventMomentumPhase, value: Int64(mp))
+                ev.flags = CGEventFlags(rawValue: flags & kStandardModifierFlagsMask)
+                ev.setIntegerValueField(.eventSourceUserData, value: kInjectedEventMagic)
+                ev.post(tap: .cghidEventTap)
+            }
+
+        case .injectKey(let keyCode, let isDown, let isRepeat, let flags):
+            if let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: isDown) {
+                ev.flags = CGEventFlags(rawValue: flags & kStandardModifierFlagsMask)
+                if isRepeat { ev.setIntegerValueField(.keyboardEventAutorepeat, value: 1) }
+                ev.setIntegerValueField(.eventSourceUserData, value: kInjectedEventMagic)
+                ev.post(tap: .cghidEventTap)
+            }
+
+        case .injectFlags(let keyCode, let flags):
+            // Construct proper keyboard event with virtual modifier keyCode so WindowServer updates
+            // global modifier state cleanly without emitting bogus keyCode=0 ('A') events.
+            guard keyCode != 0 else { return }
+            let cleanFlags = CGEventFlags(rawValue: flags & kStandardModifierFlagsMask)
+            let isDown = Self.isModifierPressed(keyCode: keyCode, in: cleanFlags)
+            if let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: isDown) {
+                ev.type = .flagsChanged
+                ev.flags = cleanFlags
+                ev.setIntegerValueField(.eventSourceUserData, value: kInjectedEventMagic)
+                ev.post(tap: .cghidEventTap)
+            }
+        }
+    }
+
+    private static func isModifierPressed(keyCode: UInt16, in flags: CGEventFlags) -> Bool {
+        switch keyCode {
+        case 54, 55: return flags.contains(.maskCommand)
+        case 56, 60: return flags.contains(.maskShift)
+        case 57:     return flags.contains(.maskAlphaShift)
+        case 58, 61: return flags.contains(.maskAlternate)
+        case 59, 62: return flags.contains(.maskControl)
+        case 63:     return flags.contains(.maskSecondaryFn)
+        default:     return !flags.isEmpty
+        }
+    }
+
+    private static func safeKeyCode(_ event: CGEvent) -> UInt16? {
+        let raw = event.getIntegerValueField(.keyboardEventKeycode)
+        guard raw >= 0 && raw <= Int64(UInt16.max) else { return nil }
+        return UInt16(raw)
+    }
+
+    // MARK: - CGEventTap Callback
+
+    private func handleTapEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let tap = eventTap {
+                CGEvent.tapEnable(tap: tap, enable: true)
+                if !CGEvent.tapIsEnabled(tap: tap) {
+                    peerLog("CGEventTap could not be re-enabled; releasing cursor to local safely")
+                    controller.emergencyRelease()
+                }
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        // CRITICAL ANTI-LOOP: Never re-capture synthetic events injected from peer!
+        if event.getIntegerValueField(.eventSourceUserData) == kInjectedEventMagic {
+            return Unmanaged.passUnretained(event)
+        }
+
+        let flags = event.flags.rawValue
+
+        // Emergency escape hotkey: Ctrl + Opt + Cmd + Escape (keyCode 53) ALWAYS releases!
+        if type == .keyDown, let keyCode = Self.safeKeyCode(event) {
+            let escapeMask: CGEventFlags = [.maskControl, .maskAlternate, .maskCommand]
+            if keyCode == 53 && event.flags.contains(escapeMask) {
+                peerLog("Emergency release hotkey pressed")
+                controller.emergencyRelease()
+                return nil
+            }
+        }
+
+        let suppress: Bool
+        switch type {
+        case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            let loc = event.location
+            let dx = event.getDoubleValueField(.mouseEventDeltaX)
+            let dy = event.getDoubleValueField(.mouseEventDeltaY)
+            suppress = controller.handleLocalMouseMove(
+                localX: Double(loc.x), localY: Double(loc.y),
+                deltaX: dx, deltaY: dy, flags: flags, nowNs: peerNowNs()
+            )
+
+        case .leftMouseDown, .leftMouseUp:
+            let clicks = UInt8(min(255, max(1, event.getIntegerValueField(.mouseEventClickState))))
+            suppress = controller.handleLocalMouseButton(button: .left, isDown: type == .leftMouseDown,
+                                                         clickCount: clicks, flags: flags)
+
+        case .rightMouseDown, .rightMouseUp:
+            let clicks = UInt8(min(255, max(1, event.getIntegerValueField(.mouseEventClickState))))
+            suppress = controller.handleLocalMouseButton(button: .right, isDown: type == .rightMouseDown,
+                                                         clickCount: clicks, flags: flags)
+
+        case .otherMouseDown, .otherMouseUp:
+            let clicks = UInt8(min(255, max(1, event.getIntegerValueField(.mouseEventClickState))))
+            suppress = controller.handleLocalMouseButton(button: .other, isDown: type == .otherMouseDown,
+                                                         clickCount: clicks, flags: flags)
+
+        case .scrollWheel:
+            let isCont = event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
+            let dyRaw = isCont
+                ? event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)
+                : event.getIntegerValueField(.scrollWheelEventDeltaAxis1)
+            let dxRaw = isCont
+                ? event.getIntegerValueField(.scrollWheelEventPointDeltaAxis2)
+                : event.getIntegerValueField(.scrollWheelEventDeltaAxis2)
+            let dx = Int16(max(Int64(Int16.min), min(Int64(Int16.max), dxRaw)))
+            let dy = Int16(max(Int64(Int16.min), min(Int64(Int16.max), dyRaw)))
+            let sp = UInt8(truncatingIfNeeded: event.getIntegerValueField(.scrollWheelEventScrollPhase))
+            let mp = UInt8(truncatingIfNeeded: event.getIntegerValueField(.scrollWheelEventMomentumPhase))
+            suppress = controller.handleLocalScroll(isContinuous: isCont, deltaX: dx, deltaY: dy,
+                                                    scrollPhase: sp, momentumPhase: mp, flags: flags)
+
+        case .keyDown, .keyUp:
+            guard let keyCode = Self.safeKeyCode(event) else { return Unmanaged.passUnretained(event) }
+            let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+            suppress = controller.handleLocalKey(keyCode: keyCode, isDown: type == .keyDown,
+                                                 isRepeat: isRepeat, flags: flags)
+
+        case .flagsChanged:
+            guard let keyCode = Self.safeKeyCode(event) else { return Unmanaged.passUnretained(event) }
+            suppress = controller.handleLocalFlagsChanged(keyCode: keyCode, flags: flags)
+
+        default:
+            suppress = false
+        }
+
+        return suppress ? nil : Unmanaged.passUnretained(event)
+    }
+}
