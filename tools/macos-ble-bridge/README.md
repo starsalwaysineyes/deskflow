@@ -15,6 +15,8 @@ The service ID selects a peer for discovery. Keep TLS and client certificate ver
 
 ## Use the standalone bridge with an existing Deskflow installation
 
+To use Wi-Fi and Bluetooth together, follow the [dual-path relay setup](../macos-dual-path/README.md). That setup uses a different server bridge port.
+
 For a signed Deskflow installation, build the companion app from the same Swift source with Apple's Command Line Tools and Swift 5.7 or later. Run these commands from the repository root.
 
 ```sh
