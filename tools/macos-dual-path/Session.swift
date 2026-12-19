@@ -12,9 +12,13 @@ enum WiFiMode: String {
 
 struct Tuning {
     let wifiMode: WiFiMode
-    /// Hedge delay (ms) for Server->Client BLE writes during healthy Wi-Fi bursts.
-    /// 0 disables hedging (always immediate race + stale-byte skip).
+    /// Optional hedge delay (ms) for Server->Client BLE writes during healthy Wi-Fi bursts.
+    /// Default 0: send the first update immediately at 0ms so AWDL blackouts never incur hedge lag.
     let bleHedgeMs: Int
+    /// Single coalescing window (ms) after a small BLE frame (<256B) to protect CoreBluetooth
+    /// L2CAP CoC credits (replaces v1's 16ms + 12ms double-batching with one 12ms window).
+    /// During healthy Wi-Fi, peerAckedOffset advances within this window so BLE skips stale bytes.
+    let bleBatchMs: Int
     /// Deferral delay (ms) for Client->Server BLE writes after initial handshake.
     /// Keeps reverse CNOP traffic off half-duplex BLE while Wi-Fi is healthy.
     let reverseBleDelayMs: Int
@@ -27,9 +31,10 @@ struct Tuning {
 
     static let `default` = Tuning(
         wifiMode: .auto,
-        bleHedgeMs: 8,
+        bleHedgeMs: 0,
+        bleBatchMs: 12,
         reverseBleDelayMs: 120,
-        udpFecMaxBytes: 900,
+        udpFecMaxBytes: 256,
         udpMaxPayload: 1100,
         handshakeWarmupBytes: 8 * 1024
     )
@@ -800,12 +805,13 @@ final class Session {
             }
         }
 
-        // 3. Lightweight in-flight pacing for rapid small packets over loopback->BLEBridge
-        //    so BLE controller never builds up multi-interval bufferbloat during sustained
-        //    Wi-Fi blackouts. First unACKed packet is ALWAYS 0ms immediate; bulk (>256B) is 0ms.
-        let bleUnacked = link.outputOffset > peerAckedOffset ? (link.outputOffset - peerAckedOffset) : 0
-        if bleUnacked > 0 && pendingBytes < 256 && lastBleSmallSendNs > 0 {
-            let minGapNs: UInt64 = 6_000_000 // 6ms (< half a 15ms BLE connection interval)
+        // 3. Single L2CAP-credit-friendly coalescing window after a small BLE frame (<256B).
+        //    First small update goes out at 0ms immediately; subsequent small updates wait up to
+        //    bleBatchMs (12ms, aligned to macOS 15ms BLE interval). While Wi-Fi is healthy, Wi-Fi
+        //    ACKs arrive within ~7-10ms so BLE skips those bytes completely and stays unloaded;
+        //    during an AWDL blackout, multiple mouse updates coalesce into one L2CAP SDU.
+        if tuning.bleBatchMs > 0 && pendingBytes < 256 && lastBleSmallSendNs > 0 {
+            let minGapNs = UInt64(tuning.bleBatchMs) * 1_000_000
             let targetNs = lastBleSmallSendNs + minGapNs
             if nowNs < targetNs {
                 scheduleBleWrite(atNs: targetNs)
@@ -877,9 +883,13 @@ final class Session {
             wifiQuiet = true
         }
         if wifiQuiet, let ble = links[.bluetooth], ble.lastAckSentOffset < received.next, bleAckTimer == nil {
+            // When Wi-Fi is still attached (likely just a brief ~65ms AWDL blackout), avoid
+            // crowding half-duplex BLE with reverse ACK frames; when Wi-Fi is truly offline,
+            // ACK every 25ms to keep Server's flow-control window sliding smoothly.
+            let minIntervalMs = links[.wifi] == nil ? 25 : 60
             let elapsedMs = ble.lastBleAckSentNs > 0 && nowNs >= ble.lastBleAckSentNs
-                ? Int(min(20, (nowNs - ble.lastBleAckSentNs) / 1_000_000)) : 20
-            let delayMs = max(2, 20 - elapsedMs)
+                ? Int(min(UInt64(minIntervalMs), (nowNs - ble.lastBleAckSentNs) / 1_000_000)) : minIntervalMs
+            let delayMs = max(2, minIntervalMs - elapsedMs)
             let work = DispatchWorkItem { [weak self] in
                 guard let self else { return }
                 self.bleAckTimer = nil

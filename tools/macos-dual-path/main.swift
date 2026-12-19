@@ -14,9 +14,10 @@ private func usage() -> Never {
 
     Options:
       --wifi-mode auto|udp|tcp        Wi-Fi transport mode (default: auto)
-      --ble-hedge-ms N                Server->Client BLE hedge during healthy Wi-Fi bursts (default: 8, 0=immediate)
+      --ble-hedge-ms N                Optional Server->Client BLE hedge delay (default: 0=immediate)
+      --ble-batch-ms N                BLE small-frame coalescing window for L2CAP credits (default: 12)
       --reverse-ble-delay-ms N        Client->Server BLE deferral for CNOP suppression (default: 120, 0=symmetric)
-      --udp-fec-bytes N               Max payload with unACKed tail FEC per UDP datagram (default: 900, 0=off)
+      --udp-fec-bytes N               Max payload with unACKed tail FEC per UDP datagram (default: 256, 0=off)
     """)
     exit(EXIT_FAILURE)
 }
@@ -34,6 +35,7 @@ private func parseNonNegativeInt(_ raw: String, max limit: Int) -> Int {
 var positional: [String] = []
 var wifiMode: WiFiMode = .auto
 var bleHedgeMs = Tuning.default.bleHedgeMs
+var bleBatchMs = Tuning.default.bleBatchMs
 var reverseBleDelayMs = Tuning.default.reverseBleDelayMs
 var udpFecMaxBytes = Tuning.default.udpFecMaxBytes
 
@@ -49,6 +51,10 @@ while idx < argv.count {
     case "--ble-hedge-ms":
         guard idx + 1 < argv.count else { usage() }
         bleHedgeMs = parseNonNegativeInt(argv[idx + 1], max: 500)
+        idx += 2
+    case "--ble-batch-ms":
+        guard idx + 1 < argv.count else { usage() }
+        bleBatchMs = parseNonNegativeInt(argv[idx + 1], max: 100)
         idx += 2
     case "--reverse-ble-delay-ms":
         guard idx + 1 < argv.count else { usage() }
@@ -91,6 +97,7 @@ do {
     let tuning = Tuning(
         wifiMode: wifiMode,
         bleHedgeMs: bleHedgeMs,
+        bleBatchMs: bleBatchMs,
         reverseBleDelayMs: reverseBleDelayMs,
         udpFecMaxBytes: udpFecMaxBytes,
         udpMaxPayload: Tuning.default.udpMaxPayload,
