@@ -84,7 +84,8 @@ final class MacHID {
     }
 
     func start() -> Bool {
-        guard AXIsProcessTrusted() else {
+        let promptOpts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        guard AXIsProcessTrustedWithOptions(promptOpts) else {
             peerLog("Accessibility permission required: System Settings > Privacy & Security > Accessibility -> enable Deskflow Peer.")
             return false
         }

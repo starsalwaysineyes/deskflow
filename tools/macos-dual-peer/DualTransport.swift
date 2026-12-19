@@ -415,6 +415,8 @@ final class DualTransport: NSObject {
             case .ready:
                 peerLog("Wi-Fi UDP target ready: \(peerHost):\(peerPort.rawValue)")
                 self.sendHello(on: .wifi, echoSalt: self.peerSalt ?? self.pendingPeerSalt ?? PeerCrypto.zeroSalt16)
+            case .waiting(let err):
+                peerLog("Wi-Fi UDP outbound waiting (\(err)) — check Local Network permission if prolonged")
             case .failed(let err):
                 peerLog("Wi-Fi UDP outbound failed (\(err)), recreating in 1s")
                 out.cancel()
@@ -921,9 +923,21 @@ final class DualTransport: NSObject {
         guard !stopped, let central = centralManager, central.state == .poweredOn,
               !central.isScanning, discoveredPeer == nil,
               let uuid = config.bleServiceUUID else { return }
+        let serviceID = CBUUID(nsuuid: uuid)
+        // If both Macs already share an active BLE connection (e.g., Apple Continuity or
+        // Deskflow BLE Bridge), macOS may omit advertisements; attach directly via connected peripherals!
+        let connected = central.retrieveConnectedPeripherals(withServices: [serviceID])
+        if let peer = connected.first {
+            peerLog("Found already-connected BLE peer for \(uuid.uuidString)")
+            discoveredPeer = peer
+            peer.delegate = self
+            armBLEDeadline(seconds: 15, message: "BLE connected-peer discovery timed out")
+            central.connect(peer)
+            return
+        }
         peerLog("Scanning for BLE peer service \(uuid.uuidString)")
         armBLEDeadline(seconds: 30, message: "BLE scan/connect timed out")
-        central.scanForPeripherals(withServices: nil)
+        central.scanForPeripherals(withServices: [serviceID], options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
     }
 
     // MARK: - Loopback TCP Simulated BLE (For Automated Integration Testing)

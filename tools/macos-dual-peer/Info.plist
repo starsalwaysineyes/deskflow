@@ -18,5 +18,7 @@
   <true/>
   <key>NSBluetoothAlwaysUsageDescription</key>
   <string>Deskflow Peer uses encrypted Bluetooth LE alongside Wi-Fi for low-latency bidirectional keyboard and trackpad sharing between your two Macs.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Deskflow Peer connects directly to your paired Mac over local Wi-Fi UDP for low-latency bidirectional keyboard and trackpad sharing.</string>
 </dict>
 </plist>
