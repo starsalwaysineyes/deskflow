@@ -11,7 +11,7 @@ private func usage() -> Never {
     Usage:
       DeskflowPeer keygen KEY_FILE
       DeskflowPeer run KEY_FILE --side left|right --peer HOST [OPTIONS]
-      (Or launch Deskflow Peer.app with no arguments to use ~/Library/Deskflow/peer-config.json)
+      DeskflowPeer [--background]     (Load ~/Library/Deskflow/peer-config.json; --background hides window)
 
     Options:
       --peer-name NAME                   Display name of peer Mac shown in GUI
@@ -175,9 +175,10 @@ var testBleConnect: UInt16?
 var headlessControl: UInt16?
 var loadedFromSavedConfig = false
 
-let existingSaved = (args.count == 1) ? PeerSavedConfig.load() : nil
+let loadSavedStandalone = (args.count == 1) || (args.count == 2 && args[1] == "--background")
+let existingSaved = loadSavedStandalone ? PeerSavedConfig.load() : nil
 
-if args.count == 1 {
+if loadSavedStandalone {
     guard let saved = existingSaved else { usage() }
     keyPath = saved.keyPath
     side = saved.side == "left" ? .left : (saved.side == "right" ? .right : nil)
@@ -188,7 +189,7 @@ if args.count == 1 {
     bleUUID = saved.bleUUID.flatMap(UUID.init(uuidString:))
     bleBatchMs = saved.bleBatchMs
     wifiOnly = saved.wifiOnly
-    showUI = true
+    showUI = (args.count == 1)
     loadedFromSavedConfig = true
 } else {
     guard args.count >= 3, args[1] == "run" else { usage() }
