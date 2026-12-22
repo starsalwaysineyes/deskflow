@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: 2026 starsalwaysineyes
 // SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-OpenSSL-Exception
 
+import AppKit
 import ApplicationServices
+import Carbon
 import CoreGraphics
 import Foundation
 import IOKit.pwr_mgt
@@ -59,6 +61,166 @@ private enum CoreGraphicsHelpers {
     }
 }
 
+/// Manages macOS Carbon Text Input Source (TIS) toggling so Caps Lock IME switching
+/// ("使用大写锁定键切换「ABC」输入法", including WeType/SCIM/third-party IMEs) works
+/// identically and instantaneously across both Macs.
+private final class InputSourceManager {
+    private var lastObservedID: String = ""
+    private var lastASCIIID: String?
+    private var lastNonASCIIID: String?
+    private var expectedSelfTargetID: String?
+    private var ignoredTransientID: String?
+    private var suppressSelfUntilNs: UInt64 = 0
+    private var revertEchoUntilNs: UInt64 = 0
+    private var observerToken: NSObjectProtocol?
+
+    var onUnexpectedRemoteSwitch: (() -> Void)?
+
+    func start(shouldForwardLocalSwitch: @escaping () -> Bool) {
+        seedFromSystemHistory()
+        let cur = TISCopyCurrentKeyboardInputSource().takeRetainedValue()
+        let curID = Self.sourceID(cur)
+        lastObservedID = curID
+        if Self.isASCIICapable(cur) { lastASCIIID = curID } else { lastNonASCIIID = curID }
+
+        let name = NSNotification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String)
+        observerToken = DistributedNotificationCenter.default().addObserver(
+            forName: name, object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            let nowNs = peerNowNs()
+            let current = TISCopyCurrentKeyboardInputSource().takeRetainedValue()
+            let newID = Self.sourceID(current)
+            guard !newID.isEmpty else { return }
+
+            // Ignore echoes caused by our own programmatic TISSelectInputSource (WeType emits 2–3 copies).
+            if let expected = self.expectedSelfTargetID, newID == expected, nowNs < self.suppressSelfUntilNs {
+                self.lastObservedID = newID
+                self.ignoredTransientID = nil
+                return
+            }
+            if let transient = self.ignoredTransientID, newID == transient, nowNs < self.revertEchoUntilNs {
+                return
+            }
+            guard newID != self.lastObservedID else { return }
+
+            if shouldForwardLocalSwitch() {
+                // WindowServer handled Caps Lock / Globe below CGEventTap while we are controlling
+                // the peer Mac! Revert our own local IME cleanly and forward the toggle to peer.
+                let previousID = self.lastObservedID
+                self.lastObservedID = newID
+                if !previousID.isEmpty, let prevSource = self.findSource(byID: previousID) {
+                    self.expectedSelfTargetID = previousID
+                    self.ignoredTransientID = newID
+                    self.suppressSelfUntilNs = nowNs + 300_000_000
+                    self.revertEchoUntilNs = nowNs + 120_000_000
+                    self.lastObservedID = previousID
+                    _ = TISSelectInputSource(prevSource)
+                }
+                self.onUnexpectedRemoteSwitch?()
+            } else {
+                self.lastObservedID = newID
+                if Self.isASCIICapable(current) {
+                    self.lastASCIIID = newID
+                } else {
+                    self.lastNonASCIIID = newID
+                }
+            }
+        }
+    }
+
+    func stop() {
+        if let token = observerToken {
+            DistributedNotificationCenter.default().removeObserver(token)
+            observerToken = nil
+        }
+    }
+
+    func toggleASCIIAndIME() {
+        let all = Self.selectableKeyboardSources()
+        guard all.count >= 2 else { return }
+        let current = TISCopyCurrentKeyboardInputSource().takeRetainedValue()
+        let curID = Self.sourceID(current)
+        let curIsASCII = Self.isASCIICapable(current)
+
+        if curIsASCII { lastASCIIID = curID } else { lastNonASCIIID = curID }
+
+        let target: TISInputSource?
+        if curIsASCII {
+            target = lastNonASCIIID.flatMap { id in all.first { Self.sourceID($0) == id } }
+                ?? all.first { !Self.isASCIICapable($0) }
+                ?? all.first { Self.sourceID($0) != curID }
+        } else {
+            target = lastASCIIID.flatMap { id in all.first { Self.sourceID($0) == id } }
+                ?? all.first { Self.sourceID($0) == "com.apple.keylayout.ABC" }
+                ?? all.first { Self.isASCIICapable($0) }
+                ?? all.first { Self.sourceID($0) != curID }
+        }
+        guard let chosen = target else { return }
+        let chosenID = Self.sourceID(chosen)
+        expectedSelfTargetID = chosenID
+        suppressSelfUntilNs = peerNowNs() + 350_000_000
+        lastObservedID = chosenID
+        if Self.isASCIICapable(chosen) { lastASCIIID = chosenID } else { lastNonASCIIID = chosenID }
+        let status = TISSelectInputSource(chosen)
+        peerLog("Toggled input source: \(curID) -> \(chosenID) (status=\(status))")
+    }
+
+    private func seedFromSystemHistory() {
+        let all = Self.selectableKeyboardSources()
+        let byID = Dictionary(uniqueKeysWithValues: all.map { (Self.sourceID($0), $0) })
+
+        // Respect macOS's AppleInputSourceHistory order so WeType vs SCIM and ABC vs U.S. match user's MRU!
+        if let history = UserDefaults(suiteName: "com.apple.HIToolbox")?.array(forKey: "AppleInputSourceHistory") as? [[String: Any]] {
+            for entry in history {
+                let candidateIDs: [String] = [
+                    entry["Input Mode"] as? String,
+                    entry["Bundle ID"] as? String,
+                    (entry["KeyboardLayout Name"] as? String).map { "com.apple.keylayout.\($0.replacingOccurrences(of: ".", with: ""))" },
+                ].compactMap { $0 }
+                for cid in candidateIDs {
+                    if let src = byID[cid] {
+                        if Self.isASCIICapable(src) {
+                            if lastASCIIID == nil { lastASCIIID = cid }
+                        } else {
+                            if lastNonASCIIID == nil { lastNonASCIIID = cid }
+                        }
+                    }
+                }
+            }
+        }
+        if lastASCIIID == nil {
+            lastASCIIID = all.first(where: { Self.sourceID($0) == "com.apple.keylayout.ABC" }).map(Self.sourceID)
+                ?? all.first(where: { Self.isASCIICapable($0) }).map(Self.sourceID)
+        }
+        if lastNonASCIIID == nil {
+            lastNonASCIIID = all.first(where: { !Self.isASCIICapable($0) }).map(Self.sourceID)
+        }
+    }
+
+    private func findSource(byID id: String) -> TISInputSource? {
+        Self.selectableKeyboardSources().first { Self.sourceID($0) == id }
+    }
+
+    private static func selectableKeyboardSources() -> [TISInputSource] {
+        let filter = [
+            kTISPropertyInputSourceCategory as String: kTISCategoryKeyboardInputSource as String,
+            kTISPropertyInputSourceIsSelectCapable as String: true,
+        ] as CFDictionary
+        return (TISCreateInputSourceList(filter, false)?.takeRetainedValue() as? [TISInputSource]) ?? []
+    }
+
+    private static func sourceID(_ s: TISInputSource) -> String {
+        guard let ptr = TISGetInputSourceProperty(s, kTISPropertyInputSourceID) else { return "" }
+        return Unmanaged<CFString>.fromOpaque(ptr).takeUnretainedValue() as String
+    }
+
+    private static func isASCIICapable(_ s: TISInputSource) -> Bool {
+        guard let ptr = TISGetInputSourceProperty(s, kTISPropertyInputSourceIsASCIICapable) else { return false }
+        return CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(ptr).takeUnretainedValue())
+    }
+}
+
 /// Captures local physical HID events via `CGEventTap` and injects remote events via `CGEventPost`.
 final class MacHID {
     private let controller: PeerController
@@ -76,6 +238,9 @@ final class MacHID {
     private var lastActivityWakeNs: UInt64 = 0
     private var activityAssertionID: IOPMAssertionID = 0
     private let powerQueue = DispatchQueue(label: "org.deskflow.peer.power", qos: .utility)
+    private let inputSources = InputSourceManager()
+    private var lastLocalAlphaShift = false
+    private var lastSentToggleIMENs: UInt64 = 0
 
     init(controller: PeerController) {
         self.controller = controller
@@ -157,6 +322,8 @@ final class MacHID {
         ]
         var mask: CGEventMask = 0
         for e in events { mask |= (1 << e.rawValue) }
+        // Also observe NX_SYSDEFINED (rawValue 14) ONLY for CapsLock aux-key events; all other sysdefined events pass through untouched.
+        mask |= (1 << 14)
 
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
         guard let tap = CGEvent.tapCreate(
@@ -189,6 +356,14 @@ final class MacHID {
         CoreGraphicsHelpers.enableCursorInBackground()
         CoreGraphicsHelpers.disableGlobalWarpSuppression()
 
+        lastLocalAlphaShift = CGEventSource.flagsState(.hidSystemState).contains(.maskAlphaShift)
+        inputSources.onUnexpectedRemoteSwitch = { [weak self] in
+            self?.emitDebouncedToggleIME(reason: "TISNotify")
+        }
+        inputSources.start { [weak self] in
+            self?.controller.state == .controllingRemote
+        }
+
         let b = controller.localScreen
         isActive = true
         peerLog("CGEventTap active (desktop \(Int(b.width))x\(Int(b.height)) @(\(Int(b.originX)),\(Int(b.originY))); emergency release: Ctrl+Opt+Cmd+Esc)")
@@ -204,6 +379,7 @@ final class MacHID {
     }
 
     func stop() {
+        inputSources.stop()
         restoreCursorAndMouse()
         if displayCallbackRegistered {
             let selfPtr = Unmanaged.passUnretained(self).toOpaque()
@@ -453,7 +629,21 @@ final class MacHID {
                 ev.setIntegerValueField(.eventSourceUserData, value: kInjectedEventMagic)
                 ev.post(tap: .cghidEventTap)
             }
+
+        case .toggleInputSource:
+            noteRemoteUserActivity()
+            inputSources.toggleASCIIAndIME()
         }
+    }
+
+    /// Debounces Caps Lock IME toggles across flagsChanged / NX_SYSDEFINED / TISNotify so
+    /// a single physical tap (down + up + system notification) always toggles the remote IME exactly once.
+    private func emitDebouncedToggleIME(reason: String) {
+        let nowNs = peerNowNs()
+        guard nowNs >= lastSentToggleIMENs && (nowNs - lastSentToggleIMENs) >= 280_000_000 else { return }
+        lastSentToggleIMENs = nowNs
+        peerLog("Forwarding CapsLock/IME toggle to peer (via \(reason))")
+        _ = controller.handleLocalToggleInputSource()
     }
 
     private static func isModifierPressed(keyCode: UInt16, in flags: CGEventFlags) -> Bool {
@@ -562,10 +752,44 @@ final class MacHID {
 
         case .flagsChanged:
             guard let keyCode = Self.safeKeyCode(event) else { return Unmanaged.passUnretained(event) }
-            suppress = controller.handleLocalFlagsChanged(keyCode: keyCode, flags: flags)
+            if keyCode == 57 {
+                // Caps Lock: distinguish long-press AlphaShift toggle vs short-tap IME switch!
+                let newAlphaShift = event.flags.contains(.maskAlphaShift)
+                if newAlphaShift != lastLocalAlphaShift {
+                    lastLocalAlphaShift = newAlphaShift
+                    // Suppress IME toggle briefly so releasing a long-press ALL-CAPS doesn't also toggle IME.
+                    lastSentToggleIMENs = peerNowNs() + 200_000_000
+                    suppress = controller.handleLocalFlagsChanged(keyCode: keyCode, flags: flags)
+                } else if controller.state == .controllingRemote {
+                    emitDebouncedToggleIME(reason: "flagsChanged-57")
+                    suppress = true
+                } else if controller.state == .controlledByRemote {
+                    _ = controller.handleLocalFlagsChanged(keyCode: keyCode, flags: flags)
+                    suppress = false
+                } else {
+                    suppress = false
+                }
+            } else {
+                suppress = controller.handleLocalFlagsChanged(keyCode: keyCode, flags: flags)
+            }
 
         default:
-            suppress = false
+            // Catch NX_SYSDEFINED (rawValue 14) NX_KEYTYPE_CAPS_LOCK (keyCode 4) when controlling remote.
+            if type.rawValue == 14, controller.state == .controllingRemote,
+               let nsEv = NSEvent(cgEvent: event), nsEv.subtype.rawValue == 8 {
+                let auxKey = (nsEv.data1 & 0xFFFF_0000) >> 16
+                let auxState = (nsEv.data1 & 0x0000_FF00) >> 8
+                if auxKey == 4 { // NX_KEYTYPE_CAPS_LOCK
+                    if auxState == 0x0A { // key down
+                        emitDebouncedToggleIME(reason: "NX_SYSDEFINED-CapsLock")
+                    }
+                    suppress = true
+                } else {
+                    suppress = false
+                }
+            } else {
+                suppress = false
+            }
         }
 
         return suppress ? nil : Unmanaged.passUnretained(event)

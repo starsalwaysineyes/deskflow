@@ -34,6 +34,7 @@ struct PeerUnitTests {
             .reliable(eventSeq: 6, ackEventSeq: 5, event: .flagsChanged(epoch: 2, keyCode: 56, flags: 0x20000)),
             .reliable(eventSeq: 7, ackEventSeq: 6, event: .setLayout(peerOffsetX: -2056, peerOffsetY: 0, allowVerticalCrossing: true, layoutVersion: 1_797_906_901_000)),
             .reliable(eventSeq: 8, ackEventSeq: 7, event: .setDisplays(displays: displays)),
+            .reliable(eventSeq: 9, ackEventSeq: 8, event: .toggleInputSource(epoch: 3)),
             .ack(ackEventSeq: 10, lastMoveSeq: 55, echoPingTs: 123456),
         ]
         for m in msgs {
@@ -365,5 +366,22 @@ struct PeerUnitTests {
         precondition(sActions.contains {
             if case .injectMouseMove(let x, _, _, _) = $0 { return abs(x - 65.0) < 1.0 } else { return false }
         }, "Buffered mouseMove(x=65) should take effect immediately on .enter without snapping back to x=4!")
+
+        // 10. CapsLock / IME toggle while controlling remote forwards reliably to controlled peer!
+        let a2 = PeerController(side: .right, peerEdge: .right, localDisplays: auroraDisplays, peerDisplays: shiuingDisplays)
+        let s2 = PeerController(side: .left, peerEdge: .left, localDisplays: shiuingDisplays, peerDisplays: auroraDisplays)
+        var a2Sent: [NetSend] = []
+        var s2Actions: [HostAction] = []
+        a2.onNetSend = { a2Sent.append($0) }
+        s2.onHostAction = { s2Actions.append($0) }
+        a2.updatePeerConnected(true); s2.updatePeerConnected(true)
+        for intent in a2Sent { if case .reliable(_, let m) = intent { s2.handleRemoteMessage(m, lane: .wifi) } }
+        a2Sent.removeAll()
+        _ = a2.handleLocalMouseMove(localX: 2055.5, localY: 400, deltaX: 5, deltaY: 0, flags: 0, nowNs: t + 500_000_000)
+        for intent in a2Sent { if case .reliable(_, let m) = intent { s2.handleRemoteMessage(m, lane: .wifi) } }
+        a2Sent.removeAll(); s2Actions.removeAll()
+        precondition(a2.handleLocalToggleInputSource())
+        for intent in a2Sent { if case .reliable(_, let m) = intent { s2.handleRemoteMessage(m, lane: .wifi) } }
+        precondition(s2Actions.contains(.toggleInputSource), "Peer must receive toggleInputSource action!")
     }
 }

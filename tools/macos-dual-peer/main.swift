@@ -78,6 +78,7 @@ final class HeadlessDriver {
         case .injectScroll(let cont, let dx, let dy, _, _, _): line = "ACTION scroll cont=\(cont ? 1 : 0) dx=\(dx) dy=\(dy)\n"
         case .injectKey(let k, let d, let r, let f): line = "ACTION key code=\(k) down=\(d ? 1 : 0) rep=\(r ? 1 : 0) flags=\(f)\n"
         case .injectFlags(let k, let f): line = "ACTION flags code=\(k) flags=\(f)\n"
+        case .toggleInputSource: line = "ACTION toggle_ime\n"
         }
         clientConn?.send(content: Data(line.utf8), completion: .idempotent)
     }

@@ -86,6 +86,9 @@ final class DualTransport: NSObject {
     private var udpVerifiedConn: NWConnection?
     private var udpPendingConns: [ObjectIdentifier: (conn: NWConnection, createdNs: UInt64)] = [:]
     private var udpOutbound: NWConnection?
+    private var udpOutboundRetryWork: DispatchWorkItem?
+    private var udpOutboundRetryDelayMs: Int = 600
+    private var udpOutboundStartedNs: UInt64 = 0
 
     // BLE in-process L2CAP (left = Peripheral, right = Central)
     private var peripheralManager: CBPeripheralManager?
@@ -189,6 +192,8 @@ final class DualTransport: NSObject {
         bleRetryWork = nil
         udpListener?.cancel()
         udpListener = nil
+        udpOutboundRetryWork?.cancel()
+        udpOutboundRetryWork = nil
         udpOutbound?.cancel()
         udpOutbound = nil
         udpVerifiedConn?.cancel()
@@ -338,6 +343,18 @@ final class DualTransport: NSObject {
         }
 
         let echo = peerSalt ?? pendingPeerSalt ?? PeerCrypto.zeroSalt16
+        // Auto-recover Wi-Fi UDP if outbound is missing or stuck silent (e.g. peer changed DHCP IP
+        // after sleep/wake, Wi-Fi roamed, or mDNS resolved stale address).
+        if let peerHost = config.peerHost, peerHost != "127.0.0.1", udpOutboundRetryWork == nil {
+            let wifiRecent = wifiLastSeenNs > 0 && nowNs >= wifiLastSeenNs && (nowNs - wifiLastSeenNs) < 10_000_000_000
+            let outboundOld = udpOutboundStartedNs > 0 && nowNs >= udpOutboundStartedNs && (nowNs - udpOutboundStartedNs) >= 10_000_000_000
+            if udpOutbound == nil {
+                startUDPOutbound()
+            } else if !wifiRecent && outboundOld {
+                peerLog("Wi-Fi UDP silent >10s; refreshing outbound connection to \(peerHost)")
+                startUDPOutbound()
+            }
+        }
         sendHello(on: .wifi, echoSalt: echo)
         if isBLEConnected {
             sendHello(on: .bluetooth, echoSalt: echo)
@@ -446,28 +463,39 @@ final class DualTransport: NSObject {
     private func startUDPOutbound() {
         guard !stopped, let peerHost = config.peerHost,
               let peerPort = NWEndpoint.Port(rawValue: config.udpPeerPort) else { return }
+        udpOutboundRetryWork?.cancel()
+        udpOutboundRetryWork = nil
+
         let isLoopback = peerHost == "127.0.0.1"
         let outParams = NWParameters(dtls: nil, udp: NWProtocolUDP.Options())
         outParams.serviceClass = .interactiveVideo
         if !isLoopback { outParams.requiredInterfaceType = .wifi }
 
         udpOutbound?.cancel()
+        udpOutboundStartedNs = peerNowNs()
         let out = NWConnection(host: NWEndpoint.Host(peerHost), port: peerPort, using: outParams)
         out.stateUpdateHandler = { [weak self, weak out] state in
             guard let self, !self.stopped, let out, self.udpOutbound === out else { return }
             switch state {
             case .ready:
+                self.udpOutboundRetryDelayMs = 600
+                self.udpOutboundRetryWork?.cancel()
+                self.udpOutboundRetryWork = nil
                 peerLog("Wi-Fi UDP target ready: \(peerHost):\(peerPort.rawValue)")
                 self.sendHello(on: .wifi, echoSalt: self.peerSalt ?? self.pendingPeerSalt ?? PeerCrypto.zeroSalt16)
             case .waiting(let err):
-                peerLog("Wi-Fi UDP outbound waiting (\(err)) — check Local Network permission if prolonged")
+                // On macOS 15/26, rebuilding the app changes its Mach-O LC_UUID; nehelper refreshes
+                // the Local Network UUID cache ~100ms after the first attempt, but NWConnection
+                // stays in `.waiting(ENETDOWN)` forever unless recreated! Retry with short backoff.
+                let delayMs = self.udpOutboundRetryDelayMs
+                peerLog("Wi-Fi UDP outbound waiting (\(err)); retrying in \(delayMs)ms")
+                self.scheduleUDPOutboundRetry()
             case .failed(let err):
-                peerLog("Wi-Fi UDP outbound failed (\(err)), recreating in 1s")
+                let delayMs = self.udpOutboundRetryDelayMs
+                peerLog("Wi-Fi UDP outbound failed (\(err)), recreating in \(delayMs)ms")
                 out.cancel()
                 self.udpOutbound = nil
-                DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(1)) { [weak self] in
-                    self?.startUDPOutbound()
-                }
+                self.scheduleUDPOutboundRetry()
             default:
                 break
             }
@@ -475,6 +503,20 @@ final class DualTransport: NSObject {
         out.start(queue: .main)
         udpOutbound = out
         receiveUDP(on: out, isInbound: false)
+    }
+
+    private func scheduleUDPOutboundRetry() {
+        guard !stopped, udpOutboundRetryWork == nil else { return }
+        let delayMs = udpOutboundRetryDelayMs
+        udpOutboundRetryDelayMs = min(6000, max(1200, delayMs * 2))
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.stopped else { return }
+            self.udpOutboundRetryWork = nil
+            if let out = self.udpOutbound, out.state == .ready { return }
+            self.startUDPOutbound()
+        }
+        udpOutboundRetryWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delayMs), execute: work)
     }
 
     private func acceptInboundUDP(_ conn: NWConnection) {

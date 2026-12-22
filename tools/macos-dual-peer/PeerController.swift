@@ -28,6 +28,7 @@ enum HostAction: Equatable {
     case injectScroll(isContinuous: Bool, deltaX: Int16, deltaY: Int16, scrollPhase: UInt8, momentumPhase: UInt8, flags: UInt64)
     case injectKey(keyCode: UInt16, isDown: Bool, isRepeat: Bool, flags: UInt64)
     case injectFlags(keyCode: UInt16, flags: UInt64)
+    case toggleInputSource
 }
 
 /// Outbound network intent produced by `PeerController`.
@@ -1022,6 +1023,21 @@ final class PeerController {
         }
     }
 
+    /// Triggered when the controlling Mac detects a Caps Lock (or Globe) input-source switch
+    /// while controlling the peer Mac.
+    func handleLocalToggleInputSource() -> Bool {
+        switch state {
+        case .local:
+            return false
+        case .controlledByRemote:
+            reclaimLocalFromRemote()
+            return false
+        case .controllingRemote:
+            sendReliable(.toggleInputSource(epoch: currentEpoch))
+            return true
+        }
+    }
+
     // MARK: - Control Transitions
 
     private func isApproachingCrossingSeam(localX: Double, localY: Double, deltaX: Double, deltaY: Double) -> Bool {
@@ -1288,6 +1304,10 @@ final class PeerController {
             }
             rebuildCachedSeams()
             onStateChanged?()
+
+        case .toggleInputSource(let epoch):
+            guard state == .controlledByRemote, epoch == currentEpoch else { return }
+            onHostAction?(.toggleInputSource)
         }
     }
 

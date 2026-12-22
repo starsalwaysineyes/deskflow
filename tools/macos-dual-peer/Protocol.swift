@@ -140,6 +140,7 @@ enum ReliableEvent: Equatable {
     case flagsChanged(epoch: UInt64, keyCode: UInt16, flags: UInt64)
     case setLayout(peerOffsetX: Int16, peerOffsetY: Int16, allowVerticalCrossing: Bool, layoutVersion: UInt64)
     case setDisplays(displays: [DisplayRect])
+    case toggleInputSource(epoch: UInt64)
 }
 
 enum PeerMessage: Equatable {
@@ -225,6 +226,7 @@ enum MessageCodec {
         case flagsChanged = 6
         case setLayout = 7
         case setDisplays = 8
+        case toggleInputSource = 9
     }
 
     static func encode(_ msg: PeerMessage) -> Data {
@@ -314,6 +316,9 @@ enum MessageCodec {
                     Bin.putU16(UInt16(max(320, min(65535, Int(r.width.rounded())))), into: &d)
                     Bin.putU16(UInt16(max(200, min(65535, Int(r.height.rounded())))), into: &d)
                 }
+            case .toggleInputSource(let epoch):
+                d.append(RelTag.toggleInputSource.rawValue)
+                Bin.putU64(epoch, into: &d)
             }
 
         case .ack(let ackSeq, let lastMove, let echoTs):
@@ -429,6 +434,10 @@ enum MessageCodec {
                 }
                 return .reliable(eventSeq: eventSeq, ackEventSeq: ackSeq,
                                  event: .setDisplays(displays: list))
+            case .toggleInputSource:
+                guard sub.count == 8, let epoch = Bin.getU64(sub, at: 0) else { return nil }
+                return .reliable(eventSeq: eventSeq, ackEventSeq: ackSeq,
+                                 event: .toggleInputSource(epoch: epoch))
             }
 
         case .ack:
