@@ -167,8 +167,16 @@ async def run_test(binary):
             )
             print("PASS 1: Mutual bootID authentication over dual-path succeeded.")
 
-            lr, lw = await asyncio.open_connection(LOCAL, left_ctrl)
-            rr, rw = await asyncio.open_connection(LOCAL, right_ctrl)
+            async def connect_ctrl(port):
+                for _ in range(30):
+                    try:
+                        return await asyncio.open_connection(LOCAL, port)
+                    except ConnectionRefusedError:
+                        await asyncio.sleep(0.05)
+                return await asyncio.open_connection(LOCAL, port)
+
+            lr, lw = await connect_ctrl(left_ctrl)
+            rr, rw = await connect_ctrl(right_ctrl)
             stack.callback(lw.close)
             stack.callback(rw.close)
 

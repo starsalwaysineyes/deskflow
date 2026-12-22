@@ -5,7 +5,7 @@ import AppKit
 import Foundation
 
 /// Persisted user configuration so Deskflow Peer.app can launch standalone (e.g. from Finder
-/// or Login Items) and remember the latest swapped relative screen position across restarts.
+/// or Login Items) and remember the exact 2D multi-display offset across restarts.
 struct PeerSavedConfig: Codable {
     var keyPath: String
     var side: String
@@ -17,6 +17,9 @@ struct PeerSavedConfig: Codable {
     var bleBatchMs: Int
     var wifiOnly: Bool
     var peerEdge: PeerEdge
+    var peerOffsetX: Int16?
+    var peerOffsetY: Int16?
+    var allowVerticalCrossing: Bool?
     var layoutVersion: UInt64
 
     static var defaultURL: URL {
@@ -58,120 +61,119 @@ struct PeerUISnapshot {
     let staleDroppedMoves: UInt64
     let controlState: ControlState
     let peerEdge: PeerEdge
-    let localScreen: ScreenBounds
-    let peerScreen: ScreenBounds
+    let peerOffsetX: Double
+    let peerOffsetY: Double
+    let allowVerticalCrossing: Bool
+    let localDisplays: [DisplayRect]
+    let peerDisplays: [DisplayRect]
+    let sharedSeams: [SharedSeam]
     let switches: UInt64
     let reclaims: UInt64
     let unackedReliable: Int
     let isPaused: Bool
 }
 
-// MARK: - Interactive Relative-Position Canvas (Drag Peer Card to Left / Right / Top / Bottom)
+// MARK: - True 2D Multi-Display Interactive Arrangement Canvas
 
 private final class ArrangementCanvasView: NSView {
     var snapshot: PeerUISnapshot? {
-        didSet { needsDisplay = true }
+        didSet {
+            if !draggingPeer { needsDisplay = true }
+        }
     }
-    var onSelectEdge: ((PeerEdge) -> Void)?
+    var onSnapPreview: ((Double, Double) -> (Double, Double))?
+    var onCommitOffset: ((Double, Double) -> Void)?
+    var onSwapRequested: (() -> Void)?
 
     private var draggingPeer = false
-    private var dragOffset = NSPoint.zero
-    private var dragCenter = NSPoint.zero
-    private var hoverSnapEdge: PeerEdge?
+    private var dragStartMouse = NSPoint.zero
+    private var dragStartOffset = (dx: 0.0, dy: 0.0)
+    private var previewOffset = (dx: 0.0, dy: 0.0)
+    private var currentScale: CGFloat = 0.06
+    private var currentOrigin = NSPoint.zero
 
-    override var isFlipped: Bool { false }
+    // Flipped Y matches macOS Quartz display coordinates (top = smaller Y, bottom = larger Y)!
+    override var isFlipped: Bool { true }
+
+    private func computeTransform(local: [DisplayRect], peer: [DisplayRect],
+                                  dx: Double, dy: Double) -> (scale: CGFloat, origin: NSPoint) {
+        let all = local + peer.map { $0.translated(dx: dx, dy: dy) }
+        guard let first = all.first else { return (0.05, NSPoint(x: bounds.midX, y: bounds.midY)) }
+        var minX = first.minX, maxX = first.maxX, minY = first.minY, maxY = first.maxY
+        for r in all.dropFirst() {
+            minX = min(minX, r.minX); maxX = max(maxX, r.maxX)
+            minY = min(minY, r.minY); maxY = max(maxY, r.maxY)
+        }
+        let worldW = max(1200.0, maxX - minX)
+        let worldH = max(900.0, maxY - minY)
+        let padX: CGFloat = 26
+        let padTop: CGFloat = 18
+        let padBot: CGFloat = 28
+        let availW = max(80, bounds.width - padX * 2)
+        let availH = max(80, bounds.height - padTop - padBot)
+        let scale = min(availW / CGFloat(worldW), availH / CGFloat(worldH))
+        let drawnW = CGFloat(worldW) * scale
+        let drawnH = CGFloat(worldH) * scale
+        let ox = padX + (availW - drawnW) * 0.5 - CGFloat(minX) * scale
+        let oy = padTop + (availH - drawnH) * 0.5 - CGFloat(minY) * scale
+        return (scale, NSPoint(x: ox, y: oy))
+    }
+
+    private func toViewRect(_ r: DisplayRect, scale: CGFloat, origin: NSPoint) -> NSRect {
+        NSRect(
+            x: origin.x + CGFloat(r.x) * scale,
+            y: origin.y + CGFloat(r.y) * scale,
+            width: CGFloat(r.width) * scale,
+            height: CGFloat(r.height) * scale
+        )
+    }
 
     override func resetCursorRects() {
         super.resetCursorRects()
-        let (_, peerRect) = computeRects(for: snapshot?.peerEdge ?? .right)
-        addCursorRect(peerRect, cursor: draggingPeer ? .closedHand : .openHand)
-    }
-
-    private func scaledCardSize(for screen: ScreenBounds, maxW: CGFloat, maxH: CGFloat) -> NSSize {
-        let aspect = max(0.75, min(1.9, CGFloat(screen.width / max(1.0, screen.height))))
-        var w = maxW
-        var h = w / aspect
-        if h > maxH {
-            h = maxH
-            w = h * aspect
-        }
-        return NSSize(width: round(w), height: round(h))
-    }
-
-    private func computeRects(for edge: PeerEdge) -> (local: NSRect, peer: NSRect) {
-        let localBounds = snapshot?.localScreen ?? .defaultBounds
-        let peerBounds = snapshot?.peerScreen ?? .defaultBounds
-        let maxW: CGFloat = edge.isHorizontal ? 132 : 114
-        let maxH: CGFloat = edge.isHorizontal ? 96 : 70
-        let localSize = scaledCardSize(for: localBounds, maxW: maxW, maxH: maxH)
-        let peerSize = scaledCardSize(for: peerBounds, maxW: maxW, maxH: maxH)
-        let gap: CGFloat = 14
-        let cx = bounds.midX
-        let cy = bounds.midY
-
-        switch edge {
-        case .right:
-            let totalW = localSize.width + gap + peerSize.width
-            let leftX = round(cx - totalW / 2)
-            let local = NSRect(x: leftX, y: round(cy - localSize.height / 2), width: localSize.width, height: localSize.height)
-            let peer = NSRect(x: local.maxX + gap, y: round(cy - peerSize.height / 2), width: peerSize.width, height: peerSize.height)
-            return (local, peer)
-        case .left:
-            let totalW = peerSize.width + gap + localSize.width
-            let leftX = round(cx - totalW / 2)
-            let peer = NSRect(x: leftX, y: round(cy - peerSize.height / 2), width: peerSize.width, height: peerSize.height)
-            let local = NSRect(x: peer.maxX + gap, y: round(cy - localSize.height / 2), width: localSize.width, height: localSize.height)
-            return (local, peer)
-        case .top:
-            let totalH = localSize.height + gap + peerSize.height
-            let botY = round(cy - totalH / 2)
-            let local = NSRect(x: round(cx - localSize.width / 2), y: botY, width: localSize.width, height: localSize.height)
-            let peer = NSRect(x: round(cx - peerSize.width / 2), y: local.maxY + gap, width: peerSize.width, height: peerSize.height)
-            return (local, peer)
-        case .bottom:
-            let totalH = peerSize.height + gap + localSize.height
-            let botY = round(cy - totalH / 2)
-            let peer = NSRect(x: round(cx - peerSize.width / 2), y: botY, width: peerSize.width, height: peerSize.height)
-            let local = NSRect(x: round(cx - localSize.width / 2), y: peer.maxY + gap, width: localSize.width, height: localSize.height)
-            return (local, peer)
-        }
-    }
-
-    private func closestEdge(to point: NSPoint, localCenter: NSPoint) -> PeerEdge {
-        let dx = point.x - localCenter.x
-        let dy = point.y - localCenter.y
-        if abs(dx) >= abs(dy) {
-            return dx >= 0 ? .right : .left
-        } else {
-            return dy >= 0 ? .top : .bottom
+        guard let s = snapshot else { return }
+        let dx = draggingPeer ? previewOffset.dx : s.peerOffsetX
+        let dy = draggingPeer ? previewOffset.dy : s.peerOffsetY
+        let (scale, origin) = computeTransform(local: s.localDisplays, peer: s.peerDisplays, dx: dx, dy: dy)
+        for p in s.peerDisplays {
+            let vr = toViewRect(p.translated(dx: dx, dy: dy), scale: scale, origin: origin)
+            addCursorRect(vr, cursor: draggingPeer ? .closedHand : .openHand)
         }
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard let s = snapshot else { return }
         let pt = convert(event.locationInWindow, from: nil)
-        let currentEdge = snapshot?.peerEdge ?? .right
-        let (_, peerRect) = computeRects(for: currentEdge)
-
         if event.clickCount == 2 {
-            onSelectEdge?(currentEdge.opposite)
+            onSwapRequested?()
             return
         }
-
-        if peerRect.contains(pt) {
+        let (scale, origin) = computeTransform(local: s.localDisplays, peer: s.peerDisplays,
+                                               dx: s.peerOffsetX, dy: s.peerOffsetY)
+        currentScale = scale
+        currentOrigin = origin
+        let hitPeer = s.peerDisplays.contains { p in
+            toViewRect(p.translated(dx: s.peerOffsetX, dy: s.peerOffsetY), scale: scale, origin: origin).contains(pt)
+        }
+        if hitPeer {
             draggingPeer = true
-            dragOffset = NSPoint(x: pt.x - peerRect.midX, y: pt.y - peerRect.midY)
-            dragCenter = NSPoint(x: peerRect.midX, y: peerRect.midY)
-            hoverSnapEdge = currentEdge
+            dragStartMouse = pt
+            dragStartOffset = (s.peerOffsetX, s.peerOffsetY)
+            previewOffset = (s.peerOffsetX, s.peerOffsetY)
             NSCursor.closedHand.push()
             needsDisplay = true
         }
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard draggingPeer else { return }
+        guard draggingPeer, currentScale > 0.001 else { return }
         let pt = convert(event.locationInWindow, from: nil)
-        dragCenter = NSPoint(x: pt.x - dragOffset.x, y: pt.y - dragOffset.y)
-        hoverSnapEdge = closestEdge(to: dragCenter, localCenter: NSPoint(x: bounds.midX, y: bounds.midY))
+        let rawDx = dragStartOffset.dx + Double((pt.x - dragStartMouse.x) / currentScale)
+        let rawDy = dragStartOffset.dy + Double((pt.y - dragStartMouse.y) / currentScale)
+        if let snap = onSnapPreview {
+            previewOffset = snap(rawDx, rawDy)
+        } else {
+            previewOffset = (rawDx.rounded(), rawDy.rounded())
+        }
         needsDisplay = true
     }
 
@@ -179,18 +181,14 @@ private final class ArrangementCanvasView: NSView {
         guard draggingPeer else { return }
         draggingPeer = false
         NSCursor.pop()
-        let chosen = hoverSnapEdge ?? (snapshot?.peerEdge ?? .right)
-        hoverSnapEdge = nil
+        let finalOffset = previewOffset
         window?.invalidateCursorRects(for: self)
         needsDisplay = true
-        if chosen != snapshot?.peerEdge {
-            onSelectEdge?(chosen)
-        }
+        onCommitOffset?(finalOffset.dx, finalOffset.dy)
     }
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        let activeEdge = hoverSnapEdge ?? snapshot?.peerEdge ?? .right
         let bgPath = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 12, yRadius: 12)
         NSColor.controlBackgroundColor.setFill()
         bgPath.fill()
@@ -199,196 +197,180 @@ private final class ArrangementCanvasView: NSView {
         bgPath.stroke()
 
         // Subtle alignment grid dots
-        NSColor.tertiaryLabelColor.withAlphaComponent(0.22).setFill()
+        NSColor.tertiaryLabelColor.withAlphaComponent(0.20).setFill()
         var gx: CGFloat = 18
         while gx < bounds.width - 12 {
             var gy: CGFloat = 18
-            while gy < bounds.height - 12 {
+            while gy < bounds.height - 20 {
                 NSRect(x: gx, y: gy, width: 1.5, height: 1.5).fill()
                 gy += 18
             }
             gx += 18
         }
 
-        let (localRect, snappedPeerRect) = computeRects(for: activeEdge)
+        guard let s = snapshot else { return }
+        let activeDx = draggingPeer ? previewOffset.dx : s.peerOffsetX
+        let activeDy = draggingPeer ? previewOffset.dy : s.peerOffsetY
+        let (scale, origin) = draggingPeer
+            ? (currentScale, currentOrigin)
+            : computeTransform(local: s.localDisplays, peer: s.peerDisplays, dx: activeDx, dy: activeDy)
 
-        // Draw snap target ghost while dragging
-        if draggingPeer {
-            let ghostPath = NSBezierPath(roundedRect: snappedPeerRect, xRadius: 9, yRadius: 9)
-            NSColor.controlAccentColor.withAlphaComponent(0.14).setFill()
-            ghostPath.fill()
-            NSColor.controlAccentColor.withAlphaComponent(0.75).setStroke()
-            ghostPath.lineWidth = 1.5
-            let pattern: [CGFloat] = [5, 4]
-            ghostPath.setLineDash(pattern, count: 2, phase: 0)
-            ghostPath.stroke()
+        let localActive = s.controlState == .local || s.controlState == .controllingRemote
+        let localBorder = NSColor.controlAccentColor.withAlphaComponent(localActive ? 0.95 : 0.45)
+        let localFill = NSColor.controlAccentColor.withAlphaComponent(localActive ? 0.16 : 0.08)
+
+        // Draw THIS Mac's physical displays
+        for (i, d) in s.localDisplays.enumerated() {
+            let vr = toViewRect(d, scale: scale, origin: origin).insetBy(dx: 1, dy: 1)
+            let label = i == 0 ? "本机 · 主屏" : "本机 · 副屏\(i)"
+            let sub = "\(Int(d.width))×\(Int(d.height))"
+            let badge: String? = (i == 0 && s.controlState == .controllingRemote) ? "输出键鼠中" : nil
+            drawDisplayCard(rect: vr, title: label, subtitle: sub, fill: localFill, border: localBorder, badge: badge)
         }
 
-        // Draw active crossing seam between the two screens
-        drawCrossingSeam(local: localRect, peer: snappedPeerRect, edge: activeEdge)
-
-        // Draw THIS Mac card
-        let localActive = snapshot?.controlState == .local || snapshot?.controlState == .controllingRemote
-        let localTitle = "本机"
-        let localSub = snapshot.map { "\($0.localName)\n\(Int($0.localScreen.width))×\(Int($0.localScreen.height))" } ?? "This Mac"
-        drawScreenCard(
-            rect: localRect,
-            title: localTitle,
-            subtitle: localSub,
-            fill: NSColor.controlAccentColor.withAlphaComponent(localActive ? 0.16 : 0.08),
-            border: NSColor.controlAccentColor.withAlphaComponent(localActive ? 0.95 : 0.45),
-            badge: snapshot?.controlState == .controllingRemote ? "输出键鼠中" : nil
-        )
-
-        // Draw PEER Mac card (either snapped or following drag cursor)
-        let peerRect: NSRect
-        if draggingPeer {
-            peerRect = NSRect(
-                x: dragCenter.x - snappedPeerRect.width / 2,
-                y: dragCenter.y - snappedPeerRect.height / 2,
-                width: snappedPeerRect.width,
-                height: snappedPeerRect.height
-            )
-        } else {
-            peerRect = snappedPeerRect
+        // Draw PEER Mac's physical displays
+        let peerAccent = s.peerOnline ? NSColor.systemTeal : NSColor.secondaryLabelColor
+        let peerFill = peerAccent.withAlphaComponent(draggingPeer ? 0.25 : (s.peerOnline ? 0.15 : 0.07))
+        let peerBorder = peerAccent.withAlphaComponent(s.peerOnline ? 0.92 : 0.45)
+        for (i, d) in s.peerDisplays.enumerated() {
+            let vr = toViewRect(d.translated(dx: activeDx, dy: activeDy), scale: scale, origin: origin).insetBy(dx: 1, dy: 1)
+            let label = i == 0 ? "\(s.peerDisplayName) · 主屏" : "\(s.peerDisplayName) · 外接屏"
+            let sub = "\(Int(d.width))×\(Int(d.height))"
+            let badge: String?
+            if i == 0 {
+                badge = s.controlState == .controllingRemote ? "正被控制"
+                    : (s.controlState == .controlledByRemote ? "正在控本机" : nil)
+            } else {
+                badge = nil
+            }
+            drawDisplayCard(rect: vr, title: label, subtitle: sub, fill: peerFill, border: peerBorder, badge: badge)
         }
-        let peerOnline = snapshot?.peerOnline ?? false
-        let peerControlled = snapshot?.controlState == .controllingRemote
-        let peerControllingUs = snapshot?.controlState == .controlledByRemote
-        let peerAccent = peerOnline ? NSColor.systemTeal : NSColor.secondaryLabelColor
-        let peerSub = snapshot.map {
-            "\($0.peerDisplayName)\n\(Int($0.peerScreen.width))×\(Int($0.peerScreen.height))"
-        } ?? "Peer"
-        let peerBadge: String? = peerControlled ? "正被控制" : (peerControllingUs ? "正在控本机" : (peerOnline ? "可拖拽调位" : "未连接"))
-        drawScreenCard(
-            rect: peerRect,
-            title: "对方",
-            subtitle: peerSub,
-            fill: peerAccent.withAlphaComponent(draggingPeer ? 0.24 : (peerOnline ? 0.15 : 0.07)),
-            border: peerAccent.withAlphaComponent(peerOnline ? 0.9 : 0.45),
-            badge: peerBadge
-        )
 
-        // Small hint at bottom-right
-        let hint = "拖拽「对方」屏幕调整位置 · 双击一键互换"
+        // Draw active crossing seams (computed dynamically during drag too!)
+        let seamColor: NSColor = s.isPaused ? .systemOrange : (s.peerOnline ? .systemGreen : .tertiaryLabelColor)
+        let seams = computeSeamsForDrawing(local: s.localDisplays, peer: s.peerDisplays,
+                                           dx: activeDx, dy: activeDy,
+                                           allowVertical: s.allowVerticalCrossing)
+        for seam in seams {
+            let p1 = NSPoint(x: origin.x + CGFloat(seam.x1) * scale, y: origin.y + CGFloat(seam.y1) * scale)
+            let p2 = NSPoint(x: origin.x + CGFloat(seam.x2) * scale, y: origin.y + CGFloat(seam.y2) * scale)
+            let seamPath = NSBezierPath()
+            seamPath.move(to: p1)
+            seamPath.line(to: p2)
+            seamPath.lineWidth = 3.5
+            seamPath.lineCapStyle = .round
+            seamColor.withAlphaComponent(0.9).setStroke()
+            seamPath.stroke()
+        }
+
+        // Hint footer inside canvas
+        let hint = "2D 拖拽「\(s.peerDisplayName)」屏幕组自由对齐 · 绿线 = 实际跨屏边 · 双击互换"
         let hintAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 10),
             .foregroundColor: NSColor.tertiaryLabelColor,
         ]
         let hintSize = hint.size(withAttributes: hintAttrs)
-        hint.draw(at: NSPoint(x: bounds.midX - hintSize.width / 2, y: 6), withAttributes: hintAttrs)
+        hint.draw(at: NSPoint(x: bounds.midX - hintSize.width / 2, y: bounds.height - 18), withAttributes: hintAttrs)
     }
 
-    private func drawCrossingSeam(local: NSRect, peer: NSRect, edge: PeerEdge) {
-        let online = snapshot?.peerOnline ?? false
-        let paused = snapshot?.isPaused ?? false
-        let seamColor: NSColor = paused ? .systemOrange : (online ? .systemGreen : .tertiaryLabelColor)
-
-        let seamRect: NSRect
-        let arrow: String
-        switch edge {
-        case .right:
-            let x = (local.maxX + peer.minX) / 2
-            let y1 = max(local.minY, peer.minY) + 10
-            let y2 = min(local.maxY, peer.maxY) - 10
-            seamRect = NSRect(x: x - 1.5, y: y1, width: 3, height: max(12, y2 - y1))
-            arrow = "⇄"
-        case .left:
-            let x = (peer.maxX + local.minX) / 2
-            let y1 = max(local.minY, peer.minY) + 10
-            let y2 = min(local.maxY, peer.maxY) - 10
-            seamRect = NSRect(x: x - 1.5, y: y1, width: 3, height: max(12, y2 - y1))
-            arrow = "⇄"
-        case .top:
-            let y = (local.maxY + peer.minY) / 2
-            let x1 = max(local.minX, peer.minX) + 12
-            let x2 = min(local.maxX, peer.maxX) - 12
-            seamRect = NSRect(x: x1, y: y - 1.5, width: max(12, x2 - x1), height: 3)
-            arrow = "⇅"
-        case .bottom:
-            let y = (peer.maxY + local.minY) / 2
-            let x1 = max(local.minX, peer.minX) + 12
-            let x2 = min(local.maxX, peer.maxX) - 12
-            seamRect = NSRect(x: x1, y: y - 1.5, width: max(12, x2 - x1), height: 3)
-            arrow = "⇅"
+    private func computeSeamsForDrawing(local: [DisplayRect], peer: [DisplayRect],
+                                        dx: Double, dy: Double, allowVertical: Bool) -> [SharedSeam] {
+        var result: [SharedSeam] = []
+        let peerInLocal = peer.map { $0.translated(dx: dx, dy: dy) }
+        let tol = 12.0
+        for l in local {
+            for p in peerInLocal {
+                if abs(p.minX - l.maxX) <= tol {
+                    let y1 = max(l.minY, p.minY), y2 = min(l.maxY, p.maxY)
+                    if y2 - y1 >= 4 { result.append(SharedSeam(isVerticalSeam: true, x1: l.maxX, y1: y1, x2: l.maxX, y2: y2)) }
+                }
+                if abs(p.maxX - l.minX) <= tol {
+                    let y1 = max(l.minY, p.minY), y2 = min(l.maxY, p.maxY)
+                    if y2 - y1 >= 4 { result.append(SharedSeam(isVerticalSeam: true, x1: l.minX, y1: y1, x2: l.minX, y2: y2)) }
+                }
+                if allowVertical {
+                    if abs(p.maxY - l.minY) <= tol {
+                        let x1 = max(l.minX, p.minX), x2 = min(l.maxX, p.maxX)
+                        if x2 - x1 >= 4 { result.append(SharedSeam(isVerticalSeam: false, x1: x1, y1: l.minY, x2: x2, y2: l.minY)) }
+                    }
+                    if abs(p.minY - l.maxY) <= tol {
+                        let x1 = max(l.minX, p.minX), x2 = min(l.maxX, p.maxX)
+                        if x2 - x1 >= 4 { result.append(SharedSeam(isVerticalSeam: false, x1: x1, y1: l.maxY, x2: x2, y2: l.maxY)) }
+                    }
+                }
+            }
         }
-
-        let bar = NSBezierPath(roundedRect: seamRect, xRadius: 1.5, yRadius: 1.5)
-        seamColor.withAlphaComponent(0.7).setFill()
-        bar.fill()
-
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.boldSystemFont(ofSize: 12),
-            .foregroundColor: seamColor,
-        ]
-        let s = arrow.size(withAttributes: attrs)
-        let pill = NSRect(x: seamRect.midX - 9, y: seamRect.midY - 9, width: 18, height: 18)
-        NSColor.controlBackgroundColor.setFill()
-        NSBezierPath(ovalIn: pill).fill()
-        arrow.draw(at: NSPoint(x: seamRect.midX - s.width / 2, y: seamRect.midY - s.height / 2), withAttributes: attrs)
+        return result
     }
 
-    private func drawScreenCard(rect: NSRect, title: String, subtitle: String,
-                                fill: NSColor, border: NSColor, badge: String?) {
-        let path = NSBezierPath(roundedRect: rect, xRadius: 9, yRadius: 9)
+    private func drawDisplayCard(rect: NSRect, title: String, subtitle: String,
+                                 fill: NSColor, border: NSColor, badge: String?) {
+        let path = NSBezierPath(roundedRect: rect, xRadius: 7, yRadius: 7)
         fill.setFill()
         path.fill()
         border.setStroke()
-        path.lineWidth = 1.75
+        path.lineWidth = 1.5
         path.stroke()
 
         let para = NSMutableParagraphStyle()
         para.alignment = .center
         para.lineBreakMode = .byTruncatingMiddle
 
+        let titleFontSize: CGFloat = rect.width < 95 ? 9.5 : 11
         let titleAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.boldSystemFont(ofSize: 12.5),
+            .font: NSFont.boldSystemFont(ofSize: titleFontSize),
             .foregroundColor: NSColor.labelColor,
             .paragraphStyle: para,
         ]
         let subAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular),
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .regular),
             .foregroundColor: NSColor.secondaryLabelColor,
             .paragraphStyle: para,
         ]
 
-        let inset = rect.insetBy(dx: 6, dy: 6)
-        let titleRect = NSRect(x: inset.minX, y: rect.maxY - 22, width: inset.width, height: 17)
+        let inset = rect.insetBy(dx: 4, dy: 4)
+        let centerY = rect.midY
+        let titleRect = NSRect(x: inset.minX, y: max(inset.minY, centerY - 15), width: inset.width, height: 15)
         title.draw(in: titleRect, withAttributes: titleAttrs)
 
-        let subRect = NSRect(x: inset.minX, y: rect.midY - 14, width: inset.width, height: 28)
-        subtitle.draw(in: subRect, withAttributes: subAttrs)
-
-        if let badge {
+        if rect.height >= 36 {
+            let subRect = NSRect(x: inset.minX, y: titleRect.maxY + 1, width: inset.width, height: 14)
+            subtitle.draw(in: subRect, withAttributes: subAttrs)
+        }
+        if let badge, rect.height >= 54 {
             let badgeAttrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 9.5, weight: .medium),
+                .font: NSFont.systemFont(ofSize: 9, weight: .medium),
                 .foregroundColor: border,
                 .paragraphStyle: para,
             ]
-            let bRect = NSRect(x: inset.minX, y: rect.minY + 4, width: inset.width, height: 14)
+            let bRect = NSRect(x: inset.minX, y: rect.maxY - 15, width: inset.width, height: 13)
             badge.draw(in: bRect, withAttributes: badgeAttrs)
         }
     }
 }
 
-// MARK: - Main Status & Arrangement Window
+// MARK: - Main Status & 2D Arrangement Window
 
 private final class PeerWindowController: NSWindowController {
     private let headerDot = NSTextField(labelWithString: "●")
     private let headerTitle = NSTextField(labelWithString: "正在连接…")
     private let controlPill = NSTextField(labelWithString: "本机控制中")
+    private let axWarningButton = NSButton(title: "⚠️ 需要辅助功能权限 — 点此打开系统设置（授权后自动生效）", target: nil, action: nil)
     private let wifiCardLabel = NSTextField(wrappingLabelWithString: "Wi-Fi UDP: 等待中")
     private let bleCardLabel = NSTextField(wrappingLabelWithString: "蓝牙 L2CAP: 等待中")
     private let canvas = ArrangementCanvasView()
+    private let verticalCheckbox = NSButton(checkboxWithTitle: "允许上下跨屏（如头顶外接屏）", target: nil, action: nil)
     private let edgeSegment = NSSegmentedControl(labels: ["对方在左", "对方在右", "对方在上", "对方在下"],
                                                  trackingMode: .selectOne, target: nil, action: nil)
-    private let swapButton = NSButton(title: "⇄ 交换两台 Mac 位置", target: nil, action: nil)
+    private let swapButton = NSButton(title: "⇄ 交换左右位置", target: nil, action: nil)
     private let pauseButton = NSButton(title: "暂停跨屏", target: nil, action: nil)
     private let releaseButton = NSButton(title: "紧急释放 (⌃⌥⌘⎋)", target: nil, action: nil)
-    private let axWarningButton = NSButton(title: "⚠️ 需要辅助功能权限 — 点此打开系统设置（授权后自动生效）", target: nil, action: nil)
     private let footerLabel = NSTextField(labelWithString: "")
 
     var onSelectEdge: ((PeerEdge) -> Void)?
+    var onSnapPreview: ((Double, Double) -> (Double, Double))?
+    var onCommitOffset: ((Double, Double) -> Void)?
+    var onToggleVertical: ((Bool) -> Void)?
     var onSwapPosition: (() -> Void)?
     var onTogglePause: (() -> Void)?
     var onEmergencyRelease: (() -> Void)?
@@ -398,12 +380,12 @@ private final class PeerWindowController: NSWindowController {
 
     init() {
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 456, height: 446),
+            contentRect: NSRect(x: 0, y: 0, width: 476, height: 506),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
         )
-        win.title = "Deskflow Peer · 双路无主从"
+        win.title = "Deskflow Peer · 双路无主从 2D 布局"
         win.isReleasedWhenClosed = false
         win.center()
         super.init(window: win)
@@ -449,6 +431,12 @@ private final class PeerWindowController: NSWindowController {
         headerRow.alignment = .centerY
         headerRow.spacing = 6
 
+        axWarningButton.bezelStyle = .rounded
+        axWarningButton.contentTintColor = .systemOrange
+        axWarningButton.target = self
+        axWarningButton.action = #selector(axWarningClicked)
+        axWarningButton.isHidden = true
+
         let wifiBox = makeCardContainer(wifiCardLabel)
         let bleBox = makeCardContainer(bleCardLabel)
         let lanesRow = NSStackView(views: [wifiBox, bleBox])
@@ -457,12 +445,25 @@ private final class PeerWindowController: NSWindowController {
         lanesRow.spacing = 10
 
         canvas.translatesAutoresizingMaskIntoConstraints = false
-        canvas.heightAnchor.constraint(equalToConstant: 212).isActive = true
-        canvas.onSelectEdge = { [weak self] edge in self?.onSelectEdge?(edge) }
+        canvas.heightAnchor.constraint(equalToConstant: 244).isActive = true
+        canvas.onSnapPreview = { [weak self] dx, dy in
+            self?.onSnapPreview?(dx, dy) ?? (dx, dy)
+        }
+        canvas.onCommitOffset = { [weak self] dx, dy in self?.onCommitOffset?(dx, dy) }
+        canvas.onSwapRequested = { [weak self] in self?.onSwapPosition?() }
 
         edgeSegment.target = self
         edgeSegment.action = #selector(segmentChanged)
         edgeSegment.segmentStyle = .rounded
+
+        verticalCheckbox.font = NSFont.systemFont(ofSize: 11.5)
+        verticalCheckbox.target = self
+        verticalCheckbox.action = #selector(verticalToggled)
+
+        let layoutControlsRow = NSStackView(views: [edgeSegment, NSView(), verticalCheckbox])
+        layoutControlsRow.orientation = .horizontal
+        layoutControlsRow.alignment = .centerY
+        layoutControlsRow.spacing = 8
 
         swapButton.bezelStyle = .rounded
         swapButton.keyEquivalent = "s"
@@ -483,20 +484,14 @@ private final class PeerWindowController: NSWindowController {
         btnRow.distribution = .fillProportionally
         btnRow.spacing = 8
 
-        axWarningButton.bezelStyle = .rounded
-        axWarningButton.contentTintColor = .systemOrange
-        axWarningButton.target = self
-        axWarningButton.action = #selector(axWarningClicked)
-        axWarningButton.isHidden = true
-
         footerLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
         footerLabel.textColor = .secondaryLabelColor
         footerLabel.alignment = .center
 
-        let stack = NSStackView(views: [headerRow, axWarningButton, lanesRow, canvas, edgeSegment, btnRow, footerLabel])
+        let stack = NSStackView(views: [headerRow, axWarningButton, lanesRow, canvas, layoutControlsRow, btnRow, footerLabel])
         stack.orientation = .vertical
         stack.alignment = .centerX
-        stack.spacing = 12
+        stack.spacing = 11
         stack.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(stack)
 
@@ -508,6 +503,7 @@ private final class PeerWindowController: NSWindowController {
             headerRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
             lanesRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
             canvas.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            layoutControlsRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
             btnRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
             footerLabel.widthAnchor.constraint(equalTo: stack.widthAnchor),
         ])
@@ -517,6 +513,10 @@ private final class PeerWindowController: NSWindowController {
         let idx = edgeSegment.selectedSegment
         guard edgeOrder.indices.contains(idx) else { return }
         onSelectEdge?(edgeOrder[idx])
+    }
+
+    @objc private func verticalToggled() {
+        onToggleVertical?(verticalCheckbox.state == .on)
     }
 
     @objc private func swapClicked() { onSwapPosition?() }
@@ -572,9 +572,10 @@ private final class PeerWindowController: NSWindowController {
         if let segIdx = edgeOrder.firstIndex(of: s.peerEdge) {
             edgeSegment.selectedSegment = segIdx
         }
+        verticalCheckbox.state = s.allowVerticalCrossing ? .on : .off
         pauseButton.title = s.isPaused ? "恢复跨屏" : "暂停跨屏"
         canvas.snapshot = s
-        footerLabel.stringValue = "切屏: \(s.switches) · 物理抢回: \(s.reclaims) · 丢弃旧包: \(s.staleDroppedMoves) · 未确认: \(s.unackedReliable)"
+        footerLabel.stringValue = "偏移: (\(Int(s.peerOffsetX)), \(Int(s.peerOffsetY))) · 切屏: \(s.switches) · 抢回: \(s.reclaims) · 丢弃旧包: \(s.staleDroppedMoves) · 未确认: \(s.unackedReliable)"
     }
 }
 
@@ -596,6 +597,7 @@ final class PeerUIController: NSObject, NSApplicationDelegate {
 
     private let menuStatusItem = NSMenuItem(title: "状态: 初始化中…", action: nil, keyEquivalent: "")
     private let menuLayoutItem = NSMenuItem(title: "布局: —", action: nil, keyEquivalent: "")
+    private let menuVerticalItem = NSMenuItem(title: "允许上下跨屏（头顶外接屏）", action: #selector(toggleVerticalFromMenu), keyEquivalent: "")
     private let menuPauseItem = NSMenuItem(title: "暂停跨屏", action: #selector(togglePause), keyEquivalent: "")
     private var edgeMenuItems: [PeerEdge: NSMenuItem] = [:]
 
@@ -625,7 +627,6 @@ final class PeerUIController: NSObject, NSApplicationDelegate {
         refreshTimer = timer
 
         if let hid = macHID, !hid.isActive {
-            // Silently poll AXIsProcessTrusted() so granting permission activates CGEventTap automatically.
             let axTimer = Timer(timeInterval: 1.0, repeats: true) { [weak self] t in
                 guard let self, let hid = self.macHID else { t.invalidate(); return }
                 if hid.start(prompt: false) {
@@ -666,7 +667,7 @@ final class PeerUIController: NSObject, NSApplicationDelegate {
         menu.addItem(menuLayoutItem)
         menu.addItem(.separator())
 
-        let openItem = NSMenuItem(title: "打开状态与布局窗口…", action: #selector(openWindow), keyEquivalent: "o")
+        let openItem = NSMenuItem(title: "打开状态与 2D 布局窗口…", action: #selector(openWindow), keyEquivalent: "o")
         openItem.target = self
         menu.addItem(openItem)
 
@@ -676,10 +677,10 @@ final class PeerUIController: NSObject, NSApplicationDelegate {
 
         let posMenu = NSMenu()
         let labels: [(PeerEdge, String)] = [
-            (.left, "对方在左侧 (本机在右)"),
-            (.right, "对方在右侧 (本机在左)"),
-            (.top, "对方在上方 (本机在下)"),
-            (.bottom, "对方在下方 (本机在上)"),
+            (.left, "对方主屏在左侧"),
+            (.right, "对方主屏在右侧"),
+            (.top, "对方在上方"),
+            (.bottom, "对方在下方"),
         ]
         for (edge, title) in labels {
             let sub = NSMenuItem(title: title, action: #selector(selectEdgeFromMenu(_:)), keyEquivalent: "")
@@ -688,9 +689,12 @@ final class PeerUIController: NSObject, NSApplicationDelegate {
             posMenu.addItem(sub)
             edgeMenuItems[edge] = sub
         }
-        let posRoot = NSMenuItem(title: "相对位置", action: nil, keyEquivalent: "")
+        let posRoot = NSMenuItem(title: "快捷对齐", action: nil, keyEquivalent: "")
         posRoot.submenu = posMenu
         menu.addItem(posRoot)
+
+        menuVerticalItem.target = self
+        menu.addItem(menuVerticalItem)
 
         menu.addItem(.separator())
         menuPauseItem.target = self
@@ -713,6 +717,17 @@ final class PeerUIController: NSObject, NSApplicationDelegate {
         let wc = PeerWindowController()
         wc.onSelectEdge = { [weak self] edge in
             self?.controller.setLocalPeerEdge(edge, broadcast: true)
+            self?.refreshUI()
+        }
+        wc.onSnapPreview = { [weak self] dx, dy in
+            self?.controller.snapPeerOffset(candidateX: dx, candidateY: dy) ?? (dx, dy)
+        }
+        wc.onCommitOffset = { [weak self] dx, dy in
+            self?.controller.setLocalPeerOffset(dx: dx, dy: dy, broadcast: true)
+            self?.refreshUI()
+        }
+        wc.onToggleVertical = { [weak self] allow in
+            self?.controller.setAllowVerticalCrossing(allow, broadcast: true)
             self?.refreshUI()
         }
         wc.onSwapPosition = { [weak self] in
@@ -752,8 +767,12 @@ final class PeerUIController: NSObject, NSApplicationDelegate {
             staleDroppedMoves: controller.movesDroppedStale,
             controlState: controller.state,
             peerEdge: controller.peerEdge,
-            localScreen: controller.localScreen,
-            peerScreen: controller.peerScreen,
+            peerOffsetX: controller.peerOffsetX,
+            peerOffsetY: controller.peerOffsetY,
+            allowVerticalCrossing: controller.allowVerticalCrossing,
+            localDisplays: controller.localDisplays,
+            peerDisplays: controller.peerDisplays,
+            sharedSeams: controller.sharedSeams(),
             switches: controller.controlSwitches,
             reclaims: controller.physicalReclaims,
             unackedReliable: t.unackedReliable,
@@ -761,22 +780,23 @@ final class PeerUIController: NSObject, NSApplicationDelegate {
         )
     }
 
-    private func layoutSummary(_ edge: PeerEdge) -> String {
-        switch edge {
-        case .right: return "本机在左 ⇄ 对方在右"
-        case .left:  return "对方在左 ⇄ 本机在右"
-        case .top:   return "对方在上 ⇅ 本机在下"
-        case .bottom: return "本机在上 ⇅ 对方在下"
+    private func layoutSummary(_ s: PeerUISnapshot) -> String {
+        let base: String
+        switch s.peerEdge {
+        case .right: base = "本机在左 ⇄ 对方在右"
+        case .left:  base = "对方在左 ⇄ 本机在右"
+        case .top:   base = "对方在上 ⇅ 本机在下"
+        case .bottom: base = "本机在上 ⇅ 对方在下"
         }
+        return s.allowVerticalCrossing ? "\(base) (含上下)" : "\(base) (仅左右)"
     }
 
     private func refreshUI() {
         let s = makeSnapshot()
 
-        // Menu bar status dot color
         if let btn = statusItem?.button {
             let dotColor: NSColor
-            if s.isPaused {
+            if !s.hidActive || s.isPaused {
                 dotColor = .systemOrange
             } else if !s.peerOnline {
                 dotColor = .systemRed
@@ -793,7 +813,7 @@ final class PeerUIController: NSObject, NSApplicationDelegate {
                 .baselineOffset: 1.0,
             ])
             btn.attributedTitle = dot
-            btn.toolTip = "Deskflow Peer · \(layoutSummary(s.peerEdge))"
+            btn.toolTip = "Deskflow Peer · \(layoutSummary(s))"
         }
 
         if !s.peerOnline {
@@ -806,7 +826,8 @@ final class PeerUIController: NSObject, NSApplicationDelegate {
             else { laneText = "仅蓝牙" }
             menuStatusItem.title = "状态: \(laneText)"
         }
-        menuLayoutItem.title = "布局: \(layoutSummary(s.peerEdge))"
+        menuLayoutItem.title = "布局: \(layoutSummary(s))"
+        menuVerticalItem.state = s.allowVerticalCrossing ? .on : .off
         menuPauseItem.state = s.isPaused ? .on : .off
         for (edge, item) in edgeMenuItems {
             item.state = (edge == s.peerEdge) ? .on : .off
@@ -833,6 +854,11 @@ final class PeerUIController: NSObject, NSApplicationDelegate {
     @objc private func selectEdgeFromMenu(_ sender: NSMenuItem) {
         guard let edge = PeerEdge(rawValue: UInt8(sender.tag)) else { return }
         controller.setLocalPeerEdge(edge, broadcast: true)
+        refreshUI()
+    }
+
+    @objc private func toggleVerticalFromMenu() {
+        controller.setAllowVerticalCrossing(!controller.allowVerticalCrossing, broadcast: true)
         refreshUI()
     }
 

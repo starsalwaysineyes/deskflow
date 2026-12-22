@@ -63,35 +63,34 @@ final class MacHID {
         stop()
     }
 
-    /// Computes the union bounding box across all active displays so multi-monitor
-    /// arrangements only cross into the peer Mac at the true outer desktop edge.
-    static func desktopBounds() -> ScreenBounds {
+    /// Returns all active physical displays in Quartz coordinates, with the main display first.
+    static func activeDisplays() -> [DisplayRect] {
+        let mainID = CGMainDisplayID()
         var displayCount: UInt32 = 0
         guard CGGetActiveDisplayList(0, nil, &displayCount) == .success, displayCount > 0 else {
-            let b = CGDisplayBounds(CGMainDisplayID())
-            return ScreenBounds(originX: Double(b.origin.x), originY: Double(b.origin.y),
-                                width: max(320, Double(b.width)), height: max(200, Double(b.height)))
+            let b = CGDisplayBounds(mainID)
+            return [DisplayRect(x: Double(b.origin.x), y: Double(b.origin.y),
+                                width: max(320, Double(b.width)), height: max(200, Double(b.height)))]
         }
         var ids = [CGDirectDisplayID](repeating: 0, count: Int(displayCount))
         guard CGGetActiveDisplayList(displayCount, &ids, &displayCount) == .success else {
-            let b = CGDisplayBounds(CGMainDisplayID())
-            return ScreenBounds(originX: Double(b.origin.x), originY: Double(b.origin.y),
-                                width: max(320, Double(b.width)), height: max(200, Double(b.height)))
+            let b = CGDisplayBounds(mainID)
+            return [DisplayRect(x: Double(b.origin.x), y: Double(b.origin.y),
+                                width: max(320, Double(b.width)), height: max(200, Double(b.height)))]
         }
-        var unionRect = CGDisplayBounds(ids[0])
-        for id in ids.dropFirst() {
-            unionRect = unionRect.union(CGDisplayBounds(id))
+        // Keep main display at index 0 so both Macs align their primary displays deterministically.
+        var ordered: [CGDirectDisplayID] = []
+        if ids.contains(mainID) { ordered.append(mainID) }
+        for id in ids where id != mainID { ordered.append(id) }
+        return ordered.prefix(8).map { id in
+            let b = CGDisplayBounds(id)
+            return DisplayRect(x: Double(b.origin.x), y: Double(b.origin.y),
+                               width: max(320, Double(b.width)), height: max(200, Double(b.height)))
         }
-        return ScreenBounds(
-            originX: Double(unionRect.origin.x),
-            originY: Double(unionRect.origin.y),
-            width: max(320, Double(unionRect.width)),
-            height: max(200, Double(unionRect.height))
-        )
     }
 
     func refreshDisplayBounds() {
-        controller.localScreen = Self.desktopBounds()
+        controller.updateLocalDisplays(Self.activeDisplays())
     }
 
     private(set) var isActive = false

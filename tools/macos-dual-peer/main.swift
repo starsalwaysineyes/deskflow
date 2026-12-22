@@ -175,7 +175,7 @@ var testBleConnect: UInt16?
 var headlessControl: UInt16?
 var loadedFromSavedConfig = false
 
-let existingSaved = PeerSavedConfig.load()
+let existingSaved = (args.count == 1) ? PeerSavedConfig.load() : nil
 
 if args.count == 1 {
     guard let saved = existingSaved else { usage() }
@@ -259,6 +259,8 @@ if args.count == 1 {
 
 guard let chosenSide = side, let resolvedKeyPath = keyPath else { usage() }
 
+let savedForMerge = (headlessControl == nil) ? (existingSaved ?? PeerSavedConfig.load()) : nil
+
 do {
     let keyURL = URL(fileURLWithPath: resolvedKeyPath)
     let attrs = try FileManager.default.attributesOfItem(atPath: keyURL.path)
@@ -287,15 +289,27 @@ do {
     )
 
     let initialPeerEdge: PeerEdge
+    let initialOffsetX: Double?
+    let initialOffsetY: Double?
+    let initialAllowVertical: Bool
     let initialLayoutVersion: UInt64
     if let explicit = explicitPeerEdge {
         initialPeerEdge = explicit
-        initialLayoutVersion = UInt64(max(1.0, Date().timeIntervalSince1970 * 1000.0))
-    } else if let saved = existingSaved, saved.side == chosenSide.description {
+        initialOffsetX = nil
+        initialOffsetY = nil
+        initialAllowVertical = savedForMerge?.allowVerticalCrossing ?? true
+        initialLayoutVersion = 0
+    } else if let saved = savedForMerge, saved.side == chosenSide.description {
         initialPeerEdge = saved.peerEdge
-        initialLayoutVersion = saved.layoutVersion
+        initialOffsetX = saved.peerOffsetX.map(Double.init)
+        initialOffsetY = saved.peerOffsetY.map(Double.init)
+        initialAllowVertical = saved.allowVerticalCrossing ?? true
+        initialLayoutVersion = (saved.peerOffsetX != nil && saved.peerOffsetY != nil) ? saved.layoutVersion : 0
     } else {
         initialPeerEdge = PeerEdge.defaultFor(side: chosenSide)
+        initialOffsetX = nil
+        initialOffsetY = nil
+        initialAllowVertical = true
         initialLayoutVersion = 0
     }
 
@@ -303,30 +317,43 @@ do {
         keyPath: resolvedKeyPath,
         side: chosenSide.description,
         peerHost: peerHost,
-        peerName: peerName ?? existingSaved?.peerName,
+        peerName: peerName ?? savedForMerge?.peerName,
         udpListenPort: udpListenPort,
         udpPeerPort: udpPeerPort ?? udpListenPort,
         bleUUID: bleUUID?.uuidString,
         bleBatchMs: bleBatchMs,
         wifiOnly: wifiOnly,
         peerEdge: initialPeerEdge,
+        peerOffsetX: initialOffsetX.map { Int16(max(-32000, min(32000, Int($0.rounded())))) },
+        peerOffsetY: initialOffsetY.map { Int16(max(-32000, min(32000, Int($0.rounded())))) },
+        allowVerticalCrossing: initialAllowVertical,
         layoutVersion: initialLayoutVersion
     )
     if headlessControl == nil && !loadedFromSavedConfig {
         savedRecord.save()
     }
 
-    let controller = PeerController(side: chosenSide, peerEdge: initialPeerEdge, layoutVersion: initialLayoutVersion)
+    let controller = PeerController(
+        side: chosenSide,
+        peerEdge: initialPeerEdge,
+        peerOffsetX: initialOffsetX,
+        peerOffsetY: initialOffsetY,
+        allowVerticalCrossing: initialAllowVertical,
+        layoutVersion: initialLayoutVersion
+    )
     let transport = DualTransport(config: config)
     var macHID: MacHID?
     var headless: HeadlessDriver?
     var uiController: PeerUIController?
 
     controller.onNetSend = { [weak transport] intent in transport?.send(intent) }
-    controller.onLayoutChanged = { edge, ver in
-        peerLog("Layout updated: peer is now at \(edge) (ver=\(ver))")
+    controller.onLayoutChanged = { [weak controller] ox, oy, allowVert, ver in
+        peerLog("Layout updated: peerOffset=(\(ox),\(oy)) allowVertical=\(allowVert) (ver=\(ver))")
         if headlessControl == nil {
-            savedRecord.peerEdge = edge
+            savedRecord.peerEdge = controller?.peerEdge ?? savedRecord.peerEdge
+            savedRecord.peerOffsetX = ox
+            savedRecord.peerOffsetY = oy
+            savedRecord.allowVerticalCrossing = allowVert
             savedRecord.layoutVersion = ver
             savedRecord.save()
         }
@@ -384,7 +411,7 @@ do {
     sigTerm.setEventHandler(handler: shutdown)
     sigTerm.resume()
 
-    peerLog("DeskflowPeer (\(chosenSide), peerEdge=\(controller.peerEdge)) running")
+    peerLog("DeskflowPeer (\(chosenSide), offset=(\(Int(controller.peerOffsetX)),\(Int(controller.peerOffsetY))), vert=\(controller.allowVerticalCrossing)) running")
     if headlessControl == nil && !disableUI {
         let app = NSApplication.shared
         let ui = PeerUIController(
