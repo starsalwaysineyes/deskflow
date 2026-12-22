@@ -21,6 +21,7 @@ private enum CoreGraphicsHelpers {
     typealias SetPropFn = @convention(c) (UInt32, UInt32, CFString, CFTypeRef) -> Int32
     typealias SetSuppIntervalFn = @convention(c) (CFTimeInterval) -> CGError
     typealias SetSuppFilterFn = @convention(c) (UInt32, UInt32) -> CGError
+    typealias CursorIsVisibleFn = @convention(c) () -> Bool
 
     private static let handle = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY)
     private static let defaultConn: DefaultConnFn? = handle.flatMap { dlsym($0, "_CGSDefaultConnection") }
@@ -32,11 +33,17 @@ private enum CoreGraphicsHelpers {
     private static let setSuppFilter: SetSuppFilterFn? = handle.flatMap {
         dlsym($0, "CGSetLocalEventsFilterDuringSuppressionState") ?? dlsym($0, "CGSetLocalEventsFilterDuringSupressionState")
     }.map { unsafeBitCast($0, to: SetSuppFilterFn.self) }
+    private static let cursorIsVisibleFn: CursorIsVisibleFn? = handle.flatMap { dlsym($0, "CGCursorIsVisible") }
+        .map { unsafeBitCast($0, to: CursorIsVisibleFn.self) }
 
     static func enableCursorInBackground() {
         guard let connFn = defaultConn, let propFn = setProp else { return }
         let cid = connFn()
         _ = propFn(cid, cid, "SetsCursorInBackground" as CFString, kCFBooleanTrue)
+    }
+
+    static func isCursorVisible() -> Bool? {
+        cursorIsVisibleFn?()
     }
 
     static func disableGlobalWarpSuppression() {
@@ -58,8 +65,12 @@ final class MacHID {
     private let eventSource: CGEventSource?
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
-    private var cursorHidden = false
+    private var cursorHideCount = 0
     private var mouseDissociated = false
+    private var capturedAnchor: CGPoint?
+    private var lastCaptureVerifyNs: UInt64 = 0
+    private var lastDriftRelockNs: UInt64 = 0
+    private var captureRelockWork: DispatchWorkItem?
     private var displayCallbackRegistered = false
     private var lastInjectedPos: CGPoint?
     private var lastActivityWakeNs: UInt64 = 0
@@ -211,16 +222,82 @@ final class MacHID {
     }
 
     func restoreCursorAndMouse() {
+        captureRelockWork?.cancel()
+        captureRelockWork = nil
+        capturedAnchor = nil
         CoreGraphicsHelpers.disableGlobalWarpSuppression()
         if mouseDissociated {
             CGAssociateMouseAndMouseCursorPosition(1)
             mouseDissociated = false
         }
-        if cursorHidden {
+        if cursorHideCount > 0 || CoreGraphicsHelpers.isCursorVisible() == false {
             CoreGraphicsHelpers.enableCursorInBackground()
-            CGDisplayShowCursor(CGMainDisplayID())
+            while cursorHideCount > 0 {
+                CGDisplayShowCursor(CGMainDisplayID())
+                cursorHideCount -= 1
+            }
+            if CoreGraphicsHelpers.isCursorVisible() == false {
+                CGDisplayShowCursor(CGMainDisplayID())
+            }
             CGAssociateMouseAndMouseCursorPosition(1)
-            cursorHidden = false
+        }
+    }
+
+    private func hideLocalCursorOnce() {
+        CoreGraphicsHelpers.enableCursorInBackground()
+        // Only increment CGDisplayHideCursor when the cursor is actually visible (or first hide)
+        // so hide/show balance stays exact and never leaves the cursor stuck invisible.
+        if cursorHideCount == 0 || CoreGraphicsHelpers.isCursorVisible() == true {
+            CGDisplayHideCursor(CGMainDisplayID())
+            cursorHideCount += 1
+        }
+    }
+
+    /// Safe anchor point near the crossing edge, nudged away from extreme 32pt screen corners
+    /// so macOS Hot Corners / Menu Bar / Dock tracking areas don't force-unhide/re-associate cursor.
+    private func safeEdgeAnchor(parkX: Double, parkY: Double) -> CGPoint {
+        let disp = controller.localDisplays.first(where: { $0.contains(parkX, parkY, margin: 4.0) })
+            ?? controller.localDisplays.first
+            ?? .defaultDisplay
+        var x = parkX
+        var y = parkY
+        let isVerticalEdge = (abs(parkX - disp.minX) <= 3.0) || (abs(parkX - (disp.maxX - 1.0)) <= 3.0)
+        if isVerticalEdge {
+            y = min(disp.maxY - 32.0, max(disp.minY + 32.0, y))
+        } else {
+            x = min(disp.maxX - 32.0, max(disp.minX + 32.0, x))
+        }
+        return CGPoint(x: x, y: y)
+    }
+
+    /// Re-locks mouse dissociation and cursor hiding immediately if macOS WindowServer (or another
+    /// utility / Bluetooth mouse driver) dropped dissociation or un-hid the cursor while `.controllingRemote`.
+    /// IMPORTANT: Check the true WindowServer cursor position via `CGEvent(source: nil)?.location`
+    /// (NOT the tap's `event.location`, which continues accumulating virtual deltas even while dissociated!).
+    private func enforceRemoteCaptureIfNeeded(nowNs: UInt64) {
+        guard controller.state == .controllingRemote, let anchor = capturedAnchor else { return }
+        guard nowNs >= lastCaptureVerifyNs && (nowNs - lastCaptureVerifyNs) >= 40_000_000 else { return }
+        lastCaptureVerifyNs = nowNs
+
+        let trueLoc = CGEvent(source: nil)?.location ?? anchor
+        let drifted = abs(Double(trueLoc.x - anchor.x)) >= 1.5 || abs(Double(trueLoc.y - anchor.y)) >= 1.5
+        let visible = CoreGraphicsHelpers.isCursorVisible() == true
+
+        guard drifted || visible else { return }
+
+        CoreGraphicsHelpers.disableGlobalWarpSuppression()
+        if drifted {
+            CGWarpMouseCursorPosition(anchor)
+        }
+        CGAssociateMouseAndMouseCursorPosition(0)
+        mouseDissociated = true
+        if visible {
+            hideLocalCursorOnce()
+        }
+        if nowNs >= lastDriftRelockNs && (nowNs - lastDriftRelockNs) >= 500_000_000 {
+            lastDriftRelockNs = nowNs
+            peerLog(String(format: "Re-locked local cursor capture (drifted=%d visible=%d trueLoc=%.0f,%.0f anchor=%.0f,%.0f)",
+                           drifted ? 1 : 0, visible ? 1 : 0, trueLoc.x, trueLoc.y, anchor.x, anchor.y))
         }
     }
 
@@ -244,39 +321,58 @@ final class MacHID {
     func perform(_ action: HostAction) {
         switch action {
         case .captureLocalCursor(let hide, let parkX, let parkY):
-            // 1. Disable global warp suppression (0ms freeze!) and snap local cursor flush to the exact
-            //    crossing edge so fast external-mouse flicks never look stranded ~100px short of the edge.
+            // 1. Disable global warp suppression (0ms freeze!) and snap local cursor to safe edge anchor.
+            let anchor = safeEdgeAnchor(parkX: parkX, parkY: parkY)
+            capturedAnchor = anchor
+            let nowNs = peerNowNs()
+            lastCaptureVerifyNs = nowNs
+            lastDriftRelockNs = nowNs
             CoreGraphicsHelpers.disableGlobalWarpSuppression()
-            CGWarpMouseCursorPosition(CGPoint(x: parkX, y: parkY))
-            // 2. Re-assert SetsCursorInBackground (must run AFTER NSApplication initializes its CGS
-            //    connection!) and follow exact Deskflow OSXComputer::hideCursor() + leave() sequence:
-            //    HideCursor -> Associate(1) [fixes macOS cursor-not-hiding bug] -> Associate(0).
-            if hide && !cursorHidden {
-                CoreGraphicsHelpers.enableCursorInBackground()
-                CGDisplayHideCursor(CGMainDisplayID())
-                CGAssociateMouseAndMouseCursorPosition(1)
-                cursorHidden = true
+            CGWarpMouseCursorPosition(anchor)
+            // 2. Hide cursor and dissociate directly (NEVER call Associate(1) right before Associate(0)
+            //    inside CGEventTap — that races with 1000Hz external mice and leaves both cursors moving!).
+            if hide {
+                hideLocalCursorOnce()
             }
-            CoreGraphicsHelpers.disableGlobalWarpSuppression()
             CGAssociateMouseAndMouseCursorPosition(0)
             mouseDissociated = true
 
+            // 3. 15ms post-crossing verification catches any in-flight hardware mouse packet that raced
+            //    with WindowServer during the crossing frame.
+            captureRelockWork?.cancel()
+            let verify = DispatchWorkItem { [weak self] in
+                guard let self, self.controller.state == .controllingRemote, let anchor = self.capturedAnchor else { return }
+                let curLoc = CGEvent(source: nil)?.location ?? anchor
+                let drifted = abs(Double(curLoc.x - anchor.x)) >= 1.5 || abs(Double(curLoc.y - anchor.y)) >= 1.5
+                if drifted || CoreGraphicsHelpers.isCursorVisible() == true {
+                    CoreGraphicsHelpers.disableGlobalWarpSuppression()
+                    if drifted { CGWarpMouseCursorPosition(anchor) }
+                    CGAssociateMouseAndMouseCursorPosition(0)
+                    self.mouseDissociated = true
+                    if hide { self.hideLocalCursorOnce() }
+                }
+            }
+            captureRelockWork = verify
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(15), execute: verify)
+
         case .releaseLocalCursor(let warpX, let warpY):
+            captureRelockWork?.cancel()
+            captureRelockWork = nil
+            capturedAnchor = nil
             // Zero global warp suppression before and after warping so returning local cursor
             // moves smoothly on the very first 120Hz frame with zero 250ms freeze!
             CoreGraphicsHelpers.disableGlobalWarpSuppression()
             CGWarpMouseCursorPosition(CGPoint(x: warpX, y: warpY))
-            if cursorHidden {
-                CoreGraphicsHelpers.enableCursorInBackground()
+            CoreGraphicsHelpers.enableCursorInBackground()
+            while cursorHideCount > 0 {
                 CGDisplayShowCursor(CGMainDisplayID())
-                cursorHidden = false
+                cursorHideCount -= 1
             }
-            if mouseDissociated {
-                CGAssociateMouseAndMouseCursorPosition(1)
-                mouseDissociated = false
-            } else {
-                CGAssociateMouseAndMouseCursorPosition(1)
+            if CoreGraphicsHelpers.isCursorVisible() == false {
+                CGDisplayShowCursor(CGMainDisplayID())
             }
+            CGAssociateMouseAndMouseCursorPosition(1)
+            mouseDissociated = false
             CoreGraphicsHelpers.disableGlobalWarpSuppression()
 
         case .injectMouseMove(let x, let y, let buttonsMask, let flags):
@@ -384,7 +480,9 @@ final class MacHID {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             if let tap = eventTap {
                 CGEvent.tapEnable(tap: tap, enable: true)
-                if !CGEvent.tapIsEnabled(tap: tap) {
+                if CGEvent.tapIsEnabled(tap: tap) {
+                    peerLog("CGEventTap disabled (\(type.rawValue)); re-enabled cleanly")
+                } else {
                     peerLog("CGEventTap could not be re-enabled; releasing cursor to local safely")
                     controller.emergencyRelease()
                 }
@@ -412,12 +510,17 @@ final class MacHID {
         let suppress: Bool
         switch type {
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            let nowNs = peerNowNs()
             let loc = event.location
             let dx = event.getDoubleValueField(.mouseEventDeltaX)
             let dy = event.getDoubleValueField(.mouseEventDeltaY)
+            // Self-heal immediately if macOS WindowServer ever dropped dissociation or un-hid cursor!
+            if controller.state == .controllingRemote {
+                enforceRemoteCaptureIfNeeded(nowNs: nowNs)
+            }
             suppress = controller.handleLocalMouseMove(
                 localX: Double(loc.x), localY: Double(loc.y),
-                deltaX: dx, deltaY: dy, flags: flags, nowNs: peerNowNs(),
+                deltaX: dx, deltaY: dy, flags: flags, nowNs: nowNs,
                 isDragEvent: type != .mouseMoved
             )
 
