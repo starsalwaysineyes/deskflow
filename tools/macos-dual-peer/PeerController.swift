@@ -71,7 +71,6 @@ final class PeerController {
     private(set) var remoteY: Double = 0
     private var localButtonsMask: UInt8 = 0
     private var localHeldButtons: Set<MouseButton> = []
-    private var localHeldKeys: Set<UInt16> = []
 
     // Edge crossing guard so brief touch on entry doesn't immediately bounce back.
     private var edgeCooldownUntilNs: UInt64 = 0
@@ -223,13 +222,20 @@ final class PeerController {
     // MARK: - Local Physical HID Events (returns true to SUPPRESS local delivery)
 
     func handleLocalMouseMove(localX: Double, localY: Double, deltaX: Double, deltaY: Double,
-                              flags: UInt64, nowNs: UInt64) -> Bool {
+                              flags: UInt64, nowNs: UInt64, isDragEvent: Bool? = nil) -> Bool {
         let cleanFlags = flags & kStandardModifierFlagsMask
         switch state {
         case .local:
-            // Never hijack mid-drag or while a non-modifier key is held locally!
+            // If macOS explicitly delivers a plain non-drag `.mouseMoved` while local, no mouse
+            // button is physically held; clear stale `localHeldButtons` in case an OS gesture
+            // swallowed a mouseUp event.
+            if isDragEvent == false && !localHeldButtons.isEmpty {
+                localHeldButtons.removeAll()
+            }
+            // Never hijack mid-drag; do not gate on localHeldKeys because OS-intercepted
+            // shortcuts (Spotlight/Mission Control) can swallow keyUp events.
             guard peerConnected, nowNs >= edgeCooldownUntilNs,
-                  localHeldButtons.isEmpty, localHeldKeys.isEmpty else { return false }
+                  isDragEvent != true, localHeldButtons.isEmpty else { return false }
             // Check exact outer boundary of this Mac's full desktop union so multi-monitor
             // setups never falsely trigger on internal monitor edges.
             let crossed: Bool
@@ -257,9 +263,9 @@ final class PeerController {
             let returned: Bool
             if localButtonsMask == 0 && nowNs >= edgeCooldownUntilNs {
                 if side == .left {
-                    returned = remoteX < (peerScreen.minX - 1.0)
+                    returned = (remoteX < peerScreen.minX) && (deltaX < 0)
                 } else {
-                    returned = remoteX >= (peerScreen.maxX + 1.0)
+                    returned = (remoteX > peerScreen.maxX - 1.0) && (deltaX > 0)
                 }
             } else {
                 returned = false
@@ -343,10 +349,8 @@ final class PeerController {
         let cleanFlags = flags & kStandardModifierFlagsMask
         switch state {
         case .local:
-            if isDown { localHeldKeys.insert(keyCode) } else { localHeldKeys.remove(keyCode) }
             return false
         case .controlledByRemote:
-            if isDown { localHeldKeys.insert(keyCode) } else { localHeldKeys.remove(keyCode) }
             reclaimLocalFromRemote()
             return false
         case .controllingRemote:

@@ -374,6 +374,7 @@ final class DualTransport: NSObject {
 
         let listenParams = NWParameters(dtls: nil, udp: NWProtocolUDP.Options())
         listenParams.requiredLocalEndpoint = .hostPort(host: host, port: listenPort)
+        listenParams.serviceClass = .interactiveVideo
         if !isLoopback { listenParams.requiredInterfaceType = .wifi }
 
         let listener = try NWListener(using: listenParams)
@@ -405,6 +406,7 @@ final class DualTransport: NSObject {
               let peerPort = NWEndpoint.Port(rawValue: config.udpPeerPort) else { return }
         let isLoopback = peerHost == "127.0.0.1"
         let outParams = NWParameters(dtls: nil, udp: NWProtocolUDP.Options())
+        outParams.serviceClass = .interactiveVideo
         if !isLoopback { outParams.requiredInterfaceType = .wifi }
 
         udpOutbound?.cancel()
@@ -937,7 +939,10 @@ final class DualTransport: NSObject {
         }
         peerLog("Scanning for BLE peer service \(uuid.uuidString)")
         armBLEDeadline(seconds: 30, message: "BLE scan/connect timed out")
-        central.scanForPeripherals(withServices: [serviceID], options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
+        // Scan unfiltered with duplicates enabled: macOS CoreBluetooth places 128-bit UUIDs
+        // into scan-response/overflow areas when another app (e.g. BLEBridge/Continuity) also
+        // advertises from the same Mac RPA, so hardware UUID filtering drops our service ad.
+        central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
     }
 
     // MARK: - Loopback TCP Simulated BLE (For Automated Integration Testing)
@@ -1170,6 +1175,13 @@ extension DualTransport: CBCentralManagerDelegate, CBPeripheralDelegate {
         guard discoveredPeer === peripheral else { return }
         closeBLEChannel("BLE disconnected")
         resetCentralScan("BLE peer disconnected")
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didModifyServices invalidatedServices: [CBService]) {
+        guard discoveredPeer === peripheral, let uuid = config.bleServiceUUID,
+              invalidatedServices.contains(where: { $0.uuid == CBUUID(nsuuid: uuid) }) else { return }
+        closeBLEChannel("BLE service modified")
+        resetCentralScan("BLE service modified")
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {

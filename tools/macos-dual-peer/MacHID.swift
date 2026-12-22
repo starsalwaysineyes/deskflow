@@ -4,6 +4,7 @@
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import IOKit.pwr_mgt
 
 /// Unique tag stamped on every synthetic CGEvent injected by DeskflowPeer so our
 /// CGEventTap cleanly distinguishes injected remote events from real physical HID
@@ -37,14 +38,24 @@ final class MacHID {
     private var cursorHidden = false
     private var mouseDissociated = false
     private var displayCallbackRegistered = false
+    private var lastInjectedPos: CGPoint?
+    private var lastActivityWakeNs: UInt64 = 0
+    private var activityAssertionID: IOPMAssertionID = 0
 
     init(controller: PeerController) {
         self.controller = controller
-        // CRITICAL: Configure localEventsSuppressionInterval = 0 on our CGEventSource so
-        // injected mouse moves/warps NEVER trigger macOS's default 250ms local-input freeze,
-        // keeping instant physical trackpad/keyboard reclaim responsive at 120–240 Hz!
+        // CRITICAL: Configure localEventsSuppressionInterval = 0 and permit all local events
+        // during suppression states so injected events NEVER trigger macOS's default 250ms
+        // local-input freeze, keeping instant physical trackpad/keyboard reclaim responsive!
         let src = CGEventSource(stateID: .hidSystemState)
         src?.localEventsSuppressionInterval = 0.0
+        let allLocal: CGEventFilterMask = [
+            .permitLocalMouseEvents,
+            .permitLocalKeyboardEvents,
+            .permitSystemDefinedEvents,
+        ]
+        src?.setLocalEventsFilterDuringSuppressionState(allLocal, state: .eventSuppressionStateSuppressionInterval)
+        src?.setLocalEventsFilterDuringSuppressionState(allLocal, state: .eventSuppressionStateRemoteMouseDrag)
         self.eventSource = src
     }
 
@@ -171,21 +182,32 @@ final class MacHID {
         }
     }
 
+    private func noteRemoteUserActivity() {
+        let nowNs = peerNowNs()
+        // Rate-limit display wake assertions to once every 2 seconds.
+        guard nowNs >= lastActivityWakeNs && (nowNs - lastActivityWakeNs) >= 2_000_000_000 else { return }
+        lastActivityWakeNs = nowNs
+        IOPMAssertionDeclareUserActivity("DeskflowPeer remote input" as CFString,
+                                         kIOPMUserActiveLocal, &activityAssertionID)
+    }
+
     // MARK: - HostAction Execution
 
     func perform(_ action: HostAction) {
         switch action {
         case .captureLocalCursor(let hide):
-            let bounds = CGDisplayBounds(CGMainDisplayID())
-            let anchor = CGPoint(x: bounds.midX, y: bounds.midY)
-            CGWarpMouseCursorPosition(anchor)
-            CGAssociateMouseAndMouseCursorPosition(0)
-            mouseDissociated = true
+            // Hide cursor BEFORE dissociating mouse (matches Deskflow OSXComputer::leave():
+            // hiding can re-associate the cursor on macOS).
             if hide && !cursorHidden {
                 BackgroundCursor.enableInBackground()
                 CGDisplayHideCursor(CGMainDisplayID())
                 cursorHidden = true
             }
+            let bounds = CGDisplayBounds(CGMainDisplayID())
+            let anchor = CGPoint(x: bounds.midX, y: bounds.midY)
+            CGWarpMouseCursorPosition(anchor)
+            CGAssociateMouseAndMouseCursorPosition(0)
+            mouseDissociated = true
 
         case .releaseLocalCursor(let warpX, let warpY):
             CGWarpMouseCursorPosition(CGPoint(x: warpX, y: warpY))
@@ -200,6 +222,7 @@ final class MacHID {
             }
 
         case .injectMouseMove(let x, let y, let buttonsMask, let flags):
+            noteRemoteUserActivity()
             let pos = CGPoint(x: x, y: y)
             let type: CGEventType
             let btn: CGMouseButton
@@ -213,13 +236,20 @@ final class MacHID {
                 type = .mouseMoved; btn = .left
             }
             if let ev = CGEvent(mouseEventSource: eventSource, mouseType: type, mouseCursorPosition: pos, mouseButton: btn) {
+                if let prev = lastInjectedPos {
+                    ev.setDoubleValueField(.mouseEventDeltaX, value: x - Double(prev.x))
+                    ev.setDoubleValueField(.mouseEventDeltaY, value: y - Double(prev.y))
+                }
+                lastInjectedPos = pos
                 ev.flags = CGEventFlags(rawValue: flags & kStandardModifierFlagsMask)
                 ev.setIntegerValueField(.eventSourceUserData, value: kInjectedEventMagic)
                 ev.post(tap: .cghidEventTap)
             }
 
         case .injectMouseButton(let button, let isDown, let clickCount, let x, let y, let flags):
+            noteRemoteUserActivity()
             let pos = CGPoint(x: x, y: y)
+            lastInjectedPos = pos
             let (type, cgBtn): (CGEventType, CGMouseButton)
             switch button {
             case .left: (type, cgBtn) = (isDown ? .leftMouseDown : .leftMouseUp, .left)
@@ -329,7 +359,8 @@ final class MacHID {
             let dy = event.getDoubleValueField(.mouseEventDeltaY)
             suppress = controller.handleLocalMouseMove(
                 localX: Double(loc.x), localY: Double(loc.y),
-                deltaX: dx, deltaY: dy, flags: flags, nowNs: peerNowNs()
+                deltaX: dx, deltaY: dy, flags: flags, nowNs: peerNowNs(),
+                isDragEvent: type != .mouseMoved
             )
 
         case .leftMouseDown, .leftMouseUp:
