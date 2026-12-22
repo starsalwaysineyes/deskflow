@@ -24,5 +24,17 @@ xcrun swiftc -O -warnings-as-errors -target "$(uname -m)-apple-macosx12.0" \
     "$source_dir/main.swift" \
     -o "$bundle/Contents/MacOS/DeskflowPeer"
 xattr -cr "$bundle"
-codesign --force --sign - "$bundle"
+sign_id="${DESKFLOW_SIGN_IDENTITY:-}"
+if [ -z "$sign_id" ]; then
+    if security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"Deskflow Peer Local"'; then
+        sign_id="Deskflow Peer Local"
+    else
+        sign_id="-"
+    fi
+fi
+if [ "$sign_id" = "-" ]; then
+    codesign --force --sign - "$bundle"
+else
+    codesign --force --sign "$sign_id" --timestamp=none "$bundle"
+fi
 printf '%s\n' "$bundle"
