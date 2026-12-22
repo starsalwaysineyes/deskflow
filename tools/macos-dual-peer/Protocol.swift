@@ -15,6 +15,40 @@ enum PeerSide: UInt8, CustomStringConvertible {
     var description: String { self == .left ? "left" : "right" }
 }
 
+/// Physical edge of THIS Mac where the peer Mac is located.
+/// Kept completely separate from `PeerSide` (fixed crypto/BLE transport role) so users can
+/// freely swap physical desk positions (left/right/top/bottom) live with zero reconnect!
+enum PeerEdge: UInt8, CaseIterable, CustomStringConvertible, Codable {
+    case right = 1
+    case left = 2
+    case top = 3
+    case bottom = 4
+
+    var opposite: PeerEdge {
+        switch self {
+        case .right: return .left
+        case .left: return .right
+        case .top: return .bottom
+        case .bottom: return .top
+        }
+    }
+
+    var isHorizontal: Bool { self == .left || self == .right }
+
+    var description: String {
+        switch self {
+        case .right: return "right"
+        case .left: return "left"
+        case .top: return "top"
+        case .bottom: return "bottom"
+        }
+    }
+
+    static func defaultFor(side: PeerSide) -> PeerEdge {
+        side == .left ? .right : .left
+    }
+}
+
 enum Lane: UInt8, CustomStringConvertible {
     case wifi = 1
     case bluetooth = 2
@@ -51,6 +85,7 @@ enum ReliableEvent: Equatable {
     case mouseButton(epoch: UInt64, button: MouseButton, isDown: Bool, clickCount: UInt8, normX: UInt16, normY: UInt16, flags: UInt64)
     case key(epoch: UInt64, keyCode: UInt16, isDown: Bool, isRepeat: Bool, flags: UInt64)
     case flagsChanged(epoch: UInt64, keyCode: UInt16, flags: UInt64)
+    case setLayout(peerEdge: PeerEdge, layoutVersion: UInt64)
 }
 
 enum PeerMessage: Equatable {
@@ -126,6 +161,7 @@ enum MessageCodec {
         case mouseButton = 4
         case key = 5
         case flagsChanged = 6
+        case setLayout = 7
     }
 
     static func encode(_ msg: PeerMessage) -> Data {
@@ -197,6 +233,10 @@ enum MessageCodec {
                 Bin.putU64(epoch, into: &d)
                 Bin.putU16(code, into: &d)
                 Bin.putU64(flags, into: &d)
+            case .setLayout(let peerEdge, let layoutVersion):
+                d.append(RelTag.setLayout.rawValue)
+                d.append(peerEdge.rawValue)
+                Bin.putU64(layoutVersion, into: &d)
             }
 
         case .ack(let ackSeq, let lastMove, let echoTs):
@@ -284,6 +324,12 @@ enum MessageCodec {
                       let flags = Bin.getU64(sub, at: 10) else { return nil }
                 return .reliable(eventSeq: eventSeq, ackEventSeq: ackSeq,
                                  event: .flagsChanged(epoch: epoch, keyCode: code, flags: flags))
+            case .setLayout:
+                guard sub.count == 9,
+                      let edge = PeerEdge(rawValue: sub[sb]),
+                      let ver = Bin.getU64(sub, at: 1) else { return nil }
+                return .reliable(eventSeq: eventSeq, ackEventSeq: ackSeq,
+                                 event: .setLayout(peerEdge: edge, layoutVersion: ver))
             }
 
         case .ack:

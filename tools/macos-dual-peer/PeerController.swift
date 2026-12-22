@@ -62,6 +62,17 @@ final class PeerController {
     var localScreen: ScreenBounds
     var peerScreen: ScreenBounds
 
+    private(set) var peerEdge: PeerEdge
+    private(set) var layoutVersion: UInt64 = 0
+    var isSharingPaused: Bool = false {
+        didSet {
+            if isSharingPaused && state == .controllingRemote {
+                forceReleaseToLocal(notifyPeer: true)
+            }
+            onStateChanged?()
+        }
+    }
+
     private(set) var state: ControlState = .local
     private(set) var currentEpoch: UInt64 = 0
     private(set) var peerConnected = false
@@ -113,9 +124,17 @@ final class PeerController {
 
     var onHostAction: ((HostAction) -> Void)?
     var onNetSend: ((NetSend) -> Void)?
+    var onLayoutChanged: ((PeerEdge, UInt64) -> Void)?
+    var onStateChanged: (() -> Void)?
 
-    init(side: PeerSide, localScreen: ScreenBounds = .defaultBounds, peerScreen: ScreenBounds = .defaultBounds) {
+    init(side: PeerSide,
+         peerEdge: PeerEdge? = nil,
+         layoutVersion: UInt64 = 0,
+         localScreen: ScreenBounds = .defaultBounds,
+         peerScreen: ScreenBounds = .defaultBounds) {
         self.side = side
+        self.peerEdge = peerEdge ?? PeerEdge.defaultFor(side: side)
+        self.layoutVersion = layoutVersion
         self.localScreen = localScreen
         self.peerScreen = peerScreen
     }
@@ -134,6 +153,7 @@ final class PeerController {
     }
 
     func updatePeerConnected(_ connected: Bool, peerScreen newScreen: ScreenBounds? = nil, peerEpoch: UInt64 = 0) {
+        let wasConnected = peerConnected
         if let newScreen, newScreen.width >= 320, newScreen.height >= 200 {
             peerScreen = newScreen
         }
@@ -143,7 +163,33 @@ final class PeerController {
         peerConnected = connected
         if !connected {
             forceReleaseToLocal(notifyPeer: false)
+        } else if !wasConnected && layoutVersion > 0 {
+            // Re-sync most recent user-chosen layout whenever peer reconnects.
+            sendReliable(.setLayout(peerEdge: peerEdge.opposite, layoutVersion: layoutVersion))
         }
+        onStateChanged?()
+    }
+
+    /// Updates the physical edge where the peer sits relative to THIS Mac, safely releases
+    /// any active remote session, and immediately broadcasts the mirrored edge to the peer!
+    func setLocalPeerEdge(_ newEdge: PeerEdge, broadcast: Bool = true) {
+        if state != .local {
+            forceReleaseToLocal(notifyPeer: true)
+        }
+        let nowMs = UInt64(max(1.0, Date().timeIntervalSince1970 * 1000.0))
+        let newVersion = max(layoutVersion + 1, nowMs)
+        peerEdge = newEdge
+        layoutVersion = newVersion
+        onLayoutChanged?(peerEdge, layoutVersion)
+        if broadcast && peerConnected {
+            sendReliable(.setLayout(peerEdge: newEdge.opposite, layoutVersion: newVersion))
+        }
+        onStateChanged?()
+    }
+
+    /// One-click convenience for swapping two Macs' physical desk positions (left<->right or top<->bottom).
+    func swapRelativePosition() {
+        setLocalPeerEdge(peerEdge.opposite, broadcast: true)
     }
 
     /// Called when a brand-new mutually confirmed peer session begins (e.g. peer rebooted).
@@ -173,15 +219,15 @@ final class PeerController {
             return
         case .controllingRemote:
             let leaveEpoch = currentEpoch
-            let normY = toNormY(remoteY, bounds: peerScreen)
+            let normPos = normAlongEdge(x: remoteX, y: remoteY, bounds: peerScreen)
             if notifyPeer && peerConnected {
-                sendReliable(.leave(epoch: leaveEpoch, normY: normY))
+                sendReliable(.leave(epoch: leaveEpoch, normY: normPos))
             }
-            let localY = fromNormY(normY, bounds: localScreen)
-            let localX = side == .left ? max(localScreen.minX + 4, localScreen.maxX - 8) : (localScreen.minX + 8)
+            let (localX, localY) = localPointNearEdge(normPos: normPos, inset: 8)
             state = .local
             localButtonsMask = 0
             onHostAction?(.releaseLocalCursor(warpX: localX, warpY: localY))
+            onStateChanged?()
 
         case .controlledByRemote:
             releaseHeldRemoteInputs()
@@ -191,6 +237,7 @@ final class PeerController {
                 bumpEpoch()
                 sendReliable(.reclaim(epoch: currentEpoch))
             }
+            onStateChanged?()
         }
     }
 
@@ -234,18 +281,22 @@ final class PeerController {
             }
             // Never hijack mid-drag; do not gate on localHeldKeys because OS-intercepted
             // shortcuts (Spotlight/Mission Control) can swallow keyUp events.
-            guard peerConnected, nowNs >= edgeCooldownUntilNs,
+            guard peerConnected, !isSharingPaused, nowNs >= edgeCooldownUntilNs,
                   isDragEvent != true, localHeldButtons.isEmpty else { return false }
-            // Check exact outer boundary of this Mac's full desktop union so multi-monitor
-            // setups never falsely trigger on internal monitor edges.
+            // Check exact outer boundary of this Mac's full desktop union on the configured peerEdge.
             let crossed: Bool
-            if side == .left {
+            switch peerEdge {
+            case .right:
                 crossed = (localX >= localScreen.maxX - 1.5) && (deltaX > 0)
-            } else {
+            case .left:
                 crossed = (localX <= localScreen.minX + 1.5) && (deltaX < 0)
+            case .top:
+                crossed = (localY <= localScreen.minY + 1.5) && (deltaY < 0)
+            case .bottom:
+                crossed = (localY >= localScreen.maxY - 1.5) && (deltaY > 0)
             }
             guard crossed else { return false }
-            enterRemote(atLocalY: localY, initialDeltaX: deltaX, initialDeltaY: deltaY, nowNs: nowNs)
+            enterRemote(atLocalX: localX, atLocalY: localY, initialDeltaX: deltaX, initialDeltaY: deltaY, nowNs: nowNs)
             return true
 
         case .controlledByRemote:
@@ -257,15 +308,20 @@ final class PeerController {
 
         case .controllingRemote:
             remoteX += deltaX
-            remoteY = clamp(remoteY + deltaY, peerScreen.minY, max(peerScreen.minY + 1, peerScreen.maxY - 1))
+            remoteY += deltaY
 
             // Do not cross back while holding a mouse button (prevents orphaned drag-up events!).
             let returned: Bool
             if localButtonsMask == 0 && nowNs >= edgeCooldownUntilNs {
-                if side == .left {
+                switch peerEdge {
+                case .right:
                     returned = (remoteX < peerScreen.minX) && (deltaX < 0)
-                } else {
+                case .left:
                     returned = (remoteX > peerScreen.maxX - 1.0) && (deltaX > 0)
+                case .top:
+                    returned = (remoteY > peerScreen.maxY - 1.0) && (deltaY > 0)
+                case .bottom:
+                    returned = (remoteY < peerScreen.minY) && (deltaY < 0)
                 }
             } else {
                 returned = false
@@ -276,6 +332,7 @@ final class PeerController {
             }
 
             remoteX = clamp(remoteX, peerScreen.minX, max(peerScreen.minX + 1, peerScreen.maxX - 1))
+            remoteY = clamp(remoteY, peerScreen.minY, max(peerScreen.minY + 1, peerScreen.maxY - 1))
             let seq = takeMoveSeq()
             let msg = PeerMessage.mouseMove(
                 epoch: currentEpoch,
@@ -376,33 +433,67 @@ final class PeerController {
 
     // MARK: - Control Transitions
 
-    private func enterRemote(atLocalY: Double, initialDeltaX: Double, initialDeltaY: Double, nowNs: UInt64) {
+    private func normAlongEdge(x: Double, y: Double, bounds: ScreenBounds) -> UInt16 {
+        peerEdge.isHorizontal ? toNormY(y, bounds: bounds) : toNormX(x, bounds: bounds)
+    }
+
+    /// Position inside `localScreen` right next to `peerEdge` (where cursor enters/returns).
+    private func localPointNearEdge(normPos: UInt16, inset: Double) -> (Double, Double) {
+        switch peerEdge {
+        case .right:
+            return (max(localScreen.minX + 4, localScreen.maxX - inset), fromNormY(normPos, bounds: localScreen))
+        case .left:
+            return (min(localScreen.maxX - 4, localScreen.minX + inset), fromNormY(normPos, bounds: localScreen))
+        case .top:
+            return (fromNormX(normPos, bounds: localScreen), min(localScreen.maxY - 4, localScreen.minY + inset))
+        case .bottom:
+            return (fromNormX(normPos, bounds: localScreen), max(localScreen.minY + 4, localScreen.maxY - inset))
+        }
+    }
+
+    /// Initial position inside `peerScreen` when we enter the peer across `peerEdge`.
+    private func peerEntryPoint(normPos: UInt16) -> (Double, Double) {
+        switch peerEdge {
+        case .right:
+            return (peerScreen.minX + 4.0, fromNormY(normPos, bounds: peerScreen))
+        case .left:
+            return (max(peerScreen.minX, peerScreen.maxX - 5.0), fromNormY(normPos, bounds: peerScreen))
+        case .top:
+            return (fromNormX(normPos, bounds: peerScreen), max(peerScreen.minY, peerScreen.maxY - 5.0))
+        case .bottom:
+            return (fromNormX(normPos, bounds: peerScreen), peerScreen.minY + 4.0)
+        }
+    }
+
+    private func enterRemote(atLocalX localX: Double, atLocalY localY: Double,
+                             initialDeltaX: Double, initialDeltaY: Double, nowNs: UInt64) {
         bumpEpoch()
         controlSwitches += 1
         state = .controllingRemote
         edgeCooldownUntilNs = nowNs + 60_000_000
 
-        let normY = toNormY(atLocalY, bounds: localScreen)
-        let entryX = side == .left ? (peerScreen.minX + 4.0) : max(peerScreen.minX, peerScreen.maxX - 5.0)
+        let normPos = normAlongEdge(x: localX, y: localY, bounds: localScreen)
+        let (entryX, entryY) = peerEntryPoint(normPos: normPos)
         remoteX = clamp(entryX + initialDeltaX, peerScreen.minX, max(peerScreen.minX + 1, peerScreen.maxX - 1))
-        remoteY = clamp(fromNormY(normY, bounds: peerScreen) + initialDeltaY, peerScreen.minY, max(peerScreen.minY + 1, peerScreen.maxY - 1))
+        remoteY = clamp(entryY + initialDeltaY, peerScreen.minY, max(peerScreen.minY + 1, peerScreen.maxY - 1))
         localButtonsMask = 0
 
         onHostAction?(.captureLocalCursor(hide: true))
-        sendReliable(.enter(epoch: currentEpoch, normY: normY))
+        sendReliable(.enter(epoch: currentEpoch, normY: normPos))
+        onStateChanged?()
     }
 
     private func leaveRemote(nowNs: UInt64) {
         let leaveEpoch = currentEpoch
-        let normY = toNormY(remoteY, bounds: peerScreen)
+        let normPos = normAlongEdge(x: remoteX, y: remoteY, bounds: peerScreen)
         state = .local
         localButtonsMask = 0
         edgeCooldownUntilNs = nowNs + 60_000_000
 
-        let localY = fromNormY(normY, bounds: localScreen)
-        let localX = side == .left ? max(localScreen.minX + 4, localScreen.maxX - 6) : (localScreen.minX + 6)
-        sendReliable(.leave(epoch: leaveEpoch, normY: normY))
+        let (localX, localY) = localPointNearEdge(normPos: normPos, inset: 6)
+        sendReliable(.leave(epoch: leaveEpoch, normY: normPos))
         onHostAction?(.releaseLocalCursor(warpX: localX, warpY: localY))
+        onStateChanged?()
     }
 
     private func reclaimLocalFromRemote() {
@@ -412,6 +503,7 @@ final class PeerController {
         state = .local
         reclaimAccumPx = 0
         sendReliable(.reclaim(epoch: currentEpoch))
+        onStateChanged?()
     }
 
     // MARK: - Inbound Peer Messages (from EITHER Wi-Fi OR Bluetooth)
@@ -489,14 +581,13 @@ final class PeerController {
     private func applyReliable(_ event: ReliableEvent) {
         reliableApplied += 1
         switch event {
-        case .enter(let epoch, let normY):
-            // Deterministic tie-break: strictly higher epoch wins; equal epoch gives .left priority
+        case .enter(let epoch, let normPos):
+            // Deterministic tie-break: strictly higher epoch wins; equal epoch gives .left transport role priority
             // ONLY when both peers simultaneously raced into .controllingRemote (never re-enters same epoch).
             let winsTie = (epoch == currentEpoch && side == .right && state == .controllingRemote)
             guard epoch > currentEpoch || winsTie else { return }
             if state == .controllingRemote {
-                let y = fromNormY(normY, bounds: localScreen)
-                let x = side == .left ? max(localScreen.minX + 4, localScreen.maxX - 5) : (localScreen.minX + 4)
+                let (x, y) = localPointNearEdge(normPos: normPos, inset: 5)
                 localButtonsMask = 0
                 onHostAction?(.releaseLocalCursor(warpX: x, warpY: y))
             } else if state == .controlledByRemote {
@@ -509,27 +600,28 @@ final class PeerController {
             lastAppliedMoveSeq = 0
             lastAppliedScrollEpoch = currentEpoch
             lastAppliedScrollSeq = 0
-            let entryX = side == .left ? max(localScreen.minX + 4, localScreen.maxX - 5) : (localScreen.minX + 4)
-            let entryY = fromNormY(normY, bounds: localScreen)
+            let (entryX, entryY) = localPointNearEdge(normPos: normPos, inset: 5)
             lastRemoteX = entryX
             lastRemoteY = entryY
             onHostAction?(.injectMouseMove(x: entryX, y: entryY, buttonsMask: 0, flags: 0))
+            onStateChanged?()
 
         case .leave(let epoch, _):
             guard state == .controlledByRemote, epoch == currentEpoch else { return }
             releaseHeldRemoteInputs()
             state = .local
+            onStateChanged?()
 
         case .reclaim(let epoch):
             guard epoch >= currentEpoch else { return }
             adoptEpoch(epoch)
             if state == .controllingRemote {
-                let normY = toNormY(remoteY, bounds: peerScreen)
-                let localY = fromNormY(normY, bounds: localScreen)
-                let localX = side == .left ? max(localScreen.minX + 4, localScreen.maxX - 8) : (localScreen.minX + 8)
+                let normPos = normAlongEdge(x: remoteX, y: remoteY, bounds: peerScreen)
+                let (localX, localY) = localPointNearEdge(normPos: normPos, inset: 8)
                 state = .local
                 localButtonsMask = 0
                 onHostAction?(.releaseLocalCursor(warpX: localX, warpY: localY))
+                onStateChanged?()
             }
 
         case .mouseButton(let epoch, let btn, let isDown, let clicks, let nx, let ny, let flags):
@@ -558,6 +650,16 @@ final class PeerController {
             }
             heldRemoteFlags = clean
             onHostAction?(.injectFlags(keyCode: code, flags: clean))
+
+        case .setLayout(let newPeerEdge, let newVersion):
+            guard newVersion > layoutVersion else { return }
+            if state != .local {
+                forceReleaseToLocal(notifyPeer: false)
+            }
+            peerEdge = newPeerEdge
+            layoutVersion = newVersion
+            onLayoutChanged?(peerEdge, layoutVersion)
+            onStateChanged?()
         }
     }
 
@@ -608,6 +710,6 @@ final class PeerController {
     func telemetrySummary() -> String {
         let wf = movesFirstByLane[.wifi, default: 0]
         let bf = movesFirstByLane[.bluetooth, default: 0]
-        return "state=\(state) epoch=\(currentEpoch) moves=\(movesApplied)(wifi-first=\(wf) ble-first=\(bf) stale-drop=\(movesDroppedStale)) rel=\(reliableApplied)(dup=\(reliableDroppedDup)) switches=\(controlSwitches) reclaims=\(physicalReclaims)"
+        return "state=\(state) edge=\(peerEdge) epoch=\(currentEpoch) moves=\(movesApplied)(wifi-first=\(wf) ble-first=\(bf) stale-drop=\(movesDroppedStale)) rel=\(reliableApplied)(dup=\(reliableDroppedDup)) switches=\(controlSwitches) reclaims=\(physicalReclaims)"
     }
 }

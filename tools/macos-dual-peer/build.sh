@@ -20,6 +20,7 @@ xcrun swiftc -O -warnings-as-errors -target "$(uname -m)-apple-macosx12.0" \
     "$source_dir/PeerController.swift" \
     "$source_dir/DualTransport.swift" \
     "$source_dir/MacHID.swift" \
+    "$source_dir/PeerUI.swift" \
     "$source_dir/main.swift" \
     -o "$bundle/Contents/MacOS/DeskflowPeer"
 xattr -cr "$bundle"

@@ -30,6 +30,19 @@ struct PeerConfig {
     let headlessTestControlPort: UInt16?
 }
 
+struct TransportSnapshot {
+    let peerOnline: Bool
+    let wifiUp: Bool
+    let wifiRttMs: Double?
+    let wifiTxPackets: UInt64
+    let bleUp: Bool
+    let bleRssi: Int?
+    let bleTxPackets: UInt64
+    let bleCoalesced: UInt64
+    let unackedReliable: Int
+    let peerHost: String
+}
+
 /// Hardened dual-path encrypted peer transport:
 /// - Ephemeral per-boot-pair AES-256-GCM session keys derived from BOTH peers' 128-bit salts
 ///   (zero static-key nonce reuse, immune to cross-restart and same-boot `.hello` replay DoS).
@@ -123,6 +136,7 @@ final class DualTransport: NSObject {
     private var wifiTxPackets: UInt64 = 0
     private var bleTxPackets: UInt64 = 0
     private var bleMouseOverwritten: UInt64 = 0
+    private var lastBleRssi: Int?
     private var wifiRttMs: Double = 0
     private var hasWifiRtt = false
 
@@ -195,12 +209,28 @@ final class DualTransport: NSObject {
         testBleConn = nil
     }
 
-    func telemetrySummary() -> String {
+    func statusSnapshot() -> TransportSnapshot {
         let nowNs = peerNowNs()
         let wifiUp = wifiLastSeenNs > 0 && nowNs >= wifiLastSeenNs && (nowNs - wifiLastSeenNs) < 3_500_000_000
         let bleUp = isBLEConnected && bleLastSeenNs > 0 && nowNs >= bleLastSeenNs && (nowNs - bleLastSeenNs) < 5_000_000_000
-        let rttStr = hasWifiRtt ? String(format: "%.1fms", wifiRttMs) : "n/a"
-        return "peer=\(peerOnline ? "online" : "offline") wifi=\(wifiUp ? "up" : "down")(\(wifiTxPackets)pkts,rtt=\(rttStr)) ble=\(bleUp ? "up" : "down")(\(bleTxPackets)pkts,coalesced=\(bleMouseOverwritten)) unackedRel=\(unackedReliable.count)"
+        return TransportSnapshot(
+            peerOnline: peerOnline,
+            wifiUp: wifiUp,
+            wifiRttMs: hasWifiRtt ? wifiRttMs : nil,
+            wifiTxPackets: wifiTxPackets,
+            bleUp: bleUp,
+            bleRssi: lastBleRssi,
+            bleTxPackets: bleTxPackets,
+            bleCoalesced: bleMouseOverwritten,
+            unackedReliable: unackedReliable.count,
+            peerHost: config.peerHost ?? "自动对端"
+        )
+    }
+
+    func telemetrySummary() -> String {
+        let s = statusSnapshot()
+        let rttStr = s.wifiRttMs.map { String(format: "%.1fms", $0) } ?? "n/a"
+        return "peer=\(s.peerOnline ? "online" : "offline") wifi=\(s.wifiUp ? "up" : "down")(\(s.wifiTxPackets)pkts,rtt=\(rttStr)) ble=\(s.bleUp ? "up" : "down")(\(s.bleTxPackets)pkts,coalesced=\(s.bleCoalesced)) unackedRel=\(s.unackedReliable)"
     }
 
     // MARK: - Outbound Dispatch
@@ -1154,6 +1184,7 @@ extension DualTransport: CBCentralManagerDelegate, CBPeripheralDelegate {
             .flatMap { advertisementData[$0] as? [CBUUID] ?? [] }
         let matchName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) == String(serviceID.uuidString.prefix(8))
         guard services.contains(serviceID) || matchName else { return }
+        lastBleRssi = rssi.intValue
         peerLog("Found BLE peer (RSSI \(rssi) dBm)")
         central.stopScan()
         discoveredPeer = peripheral

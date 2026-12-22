@@ -94,13 +94,24 @@ final class MacHID {
         controller.localScreen = Self.desktopBounds()
     }
 
-    func start() -> Bool {
-        let promptOpts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        guard AXIsProcessTrustedWithOptions(promptOpts) else {
-            peerLog("Accessibility permission required: System Settings > Privacy & Security > Accessibility -> enable Deskflow Peer.")
+    private(set) var isActive = false
+
+    func start(prompt: Bool = true) -> Bool {
+        if isActive { return true }
+        refreshDisplayBounds()
+        let trusted: Bool
+        if prompt {
+            let promptOpts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+            trusted = AXIsProcessTrustedWithOptions(promptOpts)
+        } else {
+            trusted = AXIsProcessTrusted()
+        }
+        guard trusted else {
+            if prompt {
+                peerLog("Accessibility permission required: System Settings > Privacy & Security > Accessibility -> enable Deskflow Peer.")
+            }
             return false
         }
-        refreshDisplayBounds()
 
         let events: [CGEventType] = [
             .mouseMoved,
@@ -141,6 +152,7 @@ final class MacHID {
         }
 
         let b = controller.localScreen
+        isActive = true
         peerLog("CGEventTap active (desktop \(Int(b.width))x\(Int(b.height)) @(\(Int(b.originX)),\(Int(b.originY))); emergency release: Ctrl+Opt+Cmd+Esc)")
         return true
     }
@@ -168,6 +180,7 @@ final class MacHID {
         }
         runLoopSource = nil
         eventTap = nil
+        isActive = false
     }
 
     func restoreCursorAndMouse() {

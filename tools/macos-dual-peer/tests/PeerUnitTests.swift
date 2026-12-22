@@ -10,7 +10,8 @@ struct PeerUnitTests {
         testCryptoAndEphemeralSession()
         testBidirectionalPeerlessStateMachine()
         testMidDragGuardAndStuckInputRelease()
-        print("All hardened DeskflowPeer protocol, ephemeral crypto, bidirectional state machine, and HID safety tests passed.")
+        testDynamicLayoutSwapAndVerticalEdges()
+        print("All hardened DeskflowPeer protocol, ephemeral crypto, bidirectional state machine, dynamic layout, and HID safety tests passed.")
     }
 
     static func testMessageRoundTrip() {
@@ -26,6 +27,7 @@ struct PeerUnitTests {
             .reliable(eventSeq: 4, ackEventSeq: 3, event: .mouseButton(epoch: 2, button: .right, isDown: true, clickCount: 2, normX: 1000, normY: 2000, flags: 0x20000)),
             .reliable(eventSeq: 5, ackEventSeq: 4, event: .key(epoch: 2, keyCode: 36, isDown: true, isRepeat: true, flags: 0x100000)),
             .reliable(eventSeq: 6, ackEventSeq: 5, event: .flagsChanged(epoch: 2, keyCode: 56, flags: 0x20000)),
+            .reliable(eventSeq: 7, ackEventSeq: 6, event: .setLayout(peerEdge: .top, layoutVersion: 1_797_906_901_000)),
             .ack(ackEventSeq: 10, lastMoveSeq: 55, echoPingTs: 123456),
         ]
         for m in msgs {
@@ -194,5 +196,65 @@ struct PeerUnitTests {
         precondition(actions.contains { if case .injectFlags(56, 0) = $0 { return true } else { return false } })
         precondition(!actions.contains { if case .injectFlags(0, _) = $0 { return true } else { return false } })
         precondition(sent.contains { if case .reliable(_, .reliable(_, _, .reclaim)) = $0 { return true } else { return false } })
+    }
+
+    static func testDynamicLayoutSwapAndVerticalEdges() {
+        let a = PeerController(side: .left,
+                               localScreen: ScreenBounds(originX: 0, originY: 0, width: 1800, height: 1169),
+                               peerScreen: ScreenBounds(originX: 0, originY: 0, width: 2056, height: 1329))
+        let b = PeerController(side: .right,
+                               localScreen: ScreenBounds(originX: 0, originY: 0, width: 2056, height: 1329),
+                               peerScreen: ScreenBounds(originX: 0, originY: 0, width: 1800, height: 1169))
+        a.updatePeerConnected(true)
+        b.updatePeerConnected(true)
+        precondition(a.peerEdge == .right && b.peerEdge == .left)
+
+        var aSent: [NetSend] = []
+        var bSent: [NetSend] = []
+        a.onNetSend = { aSent.append($0) }
+        b.onNetSend = { bSent.append($0) }
+
+        // 1. User swaps physical Mac positions on A: A now has peer on LEFT -> B auto-syncs to RIGHT!
+        a.swapRelativePosition()
+        precondition(a.peerEdge == .left)
+        guard case .reliable(_, let swapMsg) = aSent.removeLast() else { preconditionFailure("Expected setLayout") }
+        b.handleRemoteMessage(swapMsg, lane: .wifi)
+        precondition(b.peerEdge == .right && b.layoutVersion == a.layoutVersion)
+
+        // Now A crosses its LEFT edge (minX) to control B, and B enters from its RIGHT edge!
+        let t: UInt64 = 5_000_000_000
+        aSent.removeAll()
+        let crossedLeft = a.handleLocalMouseMove(localX: 0.5, localY: 500, deltaX: -5, deltaY: 0, flags: 0, nowNs: t)
+        precondition(crossedLeft && a.state == .controllingRemote)
+        guard case .reliable(_, let enterMsg) = aSent.removeFirst() else { preconditionFailure("Expected enter") }
+        var bActions: [HostAction] = []
+        b.onHostAction = { bActions.append($0) }
+        b.handleRemoteMessage(enterMsg, lane: .bluetooth)
+        precondition(b.state == .controlledByRemote)
+        // B's peer is on B's RIGHT, so remote cursor MUST enter near B.maxX (2056 - 5 = 2051)!
+        precondition(bActions.contains {
+            if case .injectMouseMove(let x, _, _, _) = $0 { return x > 2040 } else { return false }
+        })
+
+        // 2. Vertical layout: B puts A on TOP -> A auto-syncs to BOTTOM (releasing active control cleanly)!
+        bSent.removeAll()
+        b.setLocalPeerEdge(.top, broadcast: true)
+        precondition(b.state == .local && b.peerEdge == .top)
+        for intent in bSent {
+            if case .reliable(_, let m) = intent { a.handleRemoteMessage(m, lane: .wifi) }
+        }
+        precondition(a.state == .local && a.peerEdge == .bottom)
+
+        // A crosses its BOTTOM edge (maxY) -> enters B from B's TOP edge (minY)!
+        aSent.removeAll()
+        let crossedBottom = a.handleLocalMouseMove(localX: 900, localY: 1168.5, deltaX: 0, deltaY: 5, flags: 0, nowNs: t + 200_000_000)
+        precondition(crossedBottom && a.state == .controllingRemote)
+        guard case .reliable(_, let enterTopMsg) = aSent.removeFirst() else { preconditionFailure("Expected top enter") }
+        bActions.removeAll()
+        b.handleRemoteMessage(enterTopMsg, lane: .wifi)
+        precondition(b.state == .controlledByRemote)
+        precondition(bActions.contains {
+            if case .injectMouseMove(_, let y, _, _) = $0 { return y < 20 } else { return false }
+        })
     }
 }

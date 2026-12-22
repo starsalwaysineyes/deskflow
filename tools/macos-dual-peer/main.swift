@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 starsalwaysineyes
 // SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-OpenSSL-Exception
 
+import AppKit
 import CryptoKit
 import Foundation
 import Network
@@ -10,18 +11,33 @@ private func usage() -> Never {
     Usage:
       DeskflowPeer keygen KEY_FILE
       DeskflowPeer run KEY_FILE --side left|right --peer HOST [OPTIONS]
+      (Or launch Deskflow Peer.app with no arguments to use ~/Library/Deskflow/peer-config.json)
 
     Options:
-      --udp-port PORT             Local Wi-Fi UDP port (default: 24813)
-      --peer-udp-port PORT        Remote Wi-Fi UDP port (default: same as --udp-port)
-      --ble-uuid UUID             Shared BLE service UUID (omit or pass --wifi-only for Wi-Fi only)
-      --ble-batch-ms N            BLE latest-mouse-wins coalescing window (default: 12)
-      --wifi-only                 Disable CoreBluetooth L2CAP lane
-      --test-ble-listen PORT      (Test only) Simulate BLE lane as loopback TCP listener
-      --test-ble-connect PORT     (Test only) Simulate BLE lane as loopback TCP client
-      --headless-control PORT     (Test only) Headless NDJSON control socket instead of CGEventTap
+      --peer-name NAME                   Display name of peer Mac shown in GUI
+      --peer-edge left|right|top|bottom  Override initial physical peer position
+      --udp-port PORT                    Local Wi-Fi UDP port (default: 24813)
+      --peer-udp-port PORT               Remote Wi-Fi UDP port (default: same as --udp-port)
+      --ble-uuid UUID                    Shared BLE service UUID (omit or pass --wifi-only for Wi-Fi only)
+      --ble-batch-ms N                   BLE latest-mouse-wins coalescing window (default: 12)
+      --wifi-only                        Disable CoreBluetooth L2CAP lane
+      --show-ui                          Open the status & layout window immediately on launch
+      --no-ui                            Run without menu bar UI
+      --test-ble-listen PORT             (Test only) Simulate BLE lane as loopback TCP listener
+      --test-ble-connect PORT            (Test only) Simulate BLE lane as loopback TCP client
+      --headless-control PORT            (Test only) Headless NDJSON control socket instead of CGEventTap
     """)
     exit(EXIT_FAILURE)
+}
+
+private func parsePeerEdge(_ raw: String) -> PeerEdge? {
+    switch raw {
+    case "left": return .left
+    case "right": return .right
+    case "top": return .top
+    case "bottom": return .bottom
+    default: return nil
+    }
 }
 
 private func parsePort(_ raw: String) -> UInt16 {
@@ -126,10 +142,11 @@ final class HeadlessDriver {
     }
 }
 
-let args = CommandLine.arguments
-guard args.count >= 3 else { usage() }
+let rawArgs = CommandLine.arguments
+// Strip macOS LaunchServices `-psn_*` argument if launched from Finder/Spotlight.
+let args = [rawArgs[0]] + rawArgs.dropFirst().filter { !$0.hasPrefix("-psn_") }
 
-if args[1] == "keygen", args.count == 3 {
+if args.count == 3, args[1] == "keygen" {
     do {
         umask(0o077)
         let data = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
@@ -141,72 +158,109 @@ if args[1] == "keygen", args.count == 3 {
     }
 }
 
-guard args[1] == "run" else { usage() }
-let keyPath = args[2]
+var keyPath: String?
 var side: PeerSide?
 var peerHost: String?
+var peerName: String?
+var explicitPeerEdge: PeerEdge?
 var udpListenPort: UInt16 = 24813
 var udpPeerPort: UInt16?
 var bleUUID: UUID?
 var bleBatchMs = 12
 var wifiOnly = false
+var showUI = false
+var disableUI = false
 var testBleListen: UInt16?
 var testBleConnect: UInt16?
 var headlessControl: UInt16?
+var loadedFromSavedConfig = false
 
-var idx = 3
-while idx < args.count {
-    switch args[idx] {
-    case "--side":
-        guard idx + 1 < args.count else { usage() }
-        if args[idx + 1] == "left" { side = .left }
-        else if args[idx + 1] == "right" { side = .right }
-        else { usage() }
-        idx += 2
-    case "--peer":
-        guard idx + 1 < args.count else { usage() }
-        peerHost = args[idx + 1]
-        idx += 2
-    case "--udp-port":
-        guard idx + 1 < args.count else { usage() }
-        udpListenPort = parsePort(args[idx + 1])
-        idx += 2
-    case "--peer-udp-port":
-        guard idx + 1 < args.count else { usage() }
-        udpPeerPort = parsePort(args[idx + 1])
-        idx += 2
-    case "--ble-uuid":
-        guard idx + 1 < args.count, let id = UUID(uuidString: args[idx + 1]) else { usage() }
-        bleUUID = id
-        idx += 2
-    case "--ble-batch-ms":
-        guard idx + 1 < args.count, let v = Int(args[idx + 1]), (0...100).contains(v) else { usage() }
-        bleBatchMs = v
-        idx += 2
-    case "--wifi-only":
-        wifiOnly = true
-        idx += 1
-    case "--test-ble-listen":
-        guard idx + 1 < args.count else { usage() }
-        testBleListen = parsePort(args[idx + 1])
-        idx += 2
-    case "--test-ble-connect":
-        guard idx + 1 < args.count else { usage() }
-        testBleConnect = parsePort(args[idx + 1])
-        idx += 2
-    case "--headless-control":
-        guard idx + 1 < args.count else { usage() }
-        headlessControl = parsePort(args[idx + 1])
-        idx += 2
-    default:
-        usage()
+let existingSaved = PeerSavedConfig.load()
+
+if args.count == 1 {
+    guard let saved = existingSaved else { usage() }
+    keyPath = saved.keyPath
+    side = saved.side == "left" ? .left : (saved.side == "right" ? .right : nil)
+    peerHost = saved.peerHost
+    peerName = saved.peerName
+    udpListenPort = saved.udpListenPort
+    udpPeerPort = saved.udpPeerPort
+    bleUUID = saved.bleUUID.flatMap(UUID.init(uuidString:))
+    bleBatchMs = saved.bleBatchMs
+    wifiOnly = saved.wifiOnly
+    showUI = true
+    loadedFromSavedConfig = true
+} else {
+    guard args.count >= 3, args[1] == "run" else { usage() }
+    keyPath = args[2]
+    var idx = 3
+    while idx < args.count {
+        switch args[idx] {
+        case "--side":
+            guard idx + 1 < args.count else { usage() }
+            if args[idx + 1] == "left" { side = .left }
+            else if args[idx + 1] == "right" { side = .right }
+            else { usage() }
+            idx += 2
+        case "--peer":
+            guard idx + 1 < args.count else { usage() }
+            peerHost = args[idx + 1]
+            idx += 2
+        case "--peer-name":
+            guard idx + 1 < args.count else { usage() }
+            peerName = args[idx + 1]
+            idx += 2
+        case "--peer-edge":
+            guard idx + 1 < args.count, let e = parsePeerEdge(args[idx + 1]) else { usage() }
+            explicitPeerEdge = e
+            idx += 2
+        case "--udp-port":
+            guard idx + 1 < args.count else { usage() }
+            udpListenPort = parsePort(args[idx + 1])
+            idx += 2
+        case "--peer-udp-port":
+            guard idx + 1 < args.count else { usage() }
+            udpPeerPort = parsePort(args[idx + 1])
+            idx += 2
+        case "--ble-uuid":
+            guard idx + 1 < args.count, let id = UUID(uuidString: args[idx + 1]) else { usage() }
+            bleUUID = id
+            idx += 2
+        case "--ble-batch-ms":
+            guard idx + 1 < args.count, let v = Int(args[idx + 1]), (0...100).contains(v) else { usage() }
+            bleBatchMs = v
+            idx += 2
+        case "--wifi-only":
+            wifiOnly = true
+            idx += 1
+        case "--show-ui":
+            showUI = true
+            idx += 1
+        case "--no-ui":
+            disableUI = true
+            idx += 1
+        case "--test-ble-listen":
+            guard idx + 1 < args.count else { usage() }
+            testBleListen = parsePort(args[idx + 1])
+            idx += 2
+        case "--test-ble-connect":
+            guard idx + 1 < args.count else { usage() }
+            testBleConnect = parsePort(args[idx + 1])
+            idx += 2
+        case "--headless-control":
+            guard idx + 1 < args.count else { usage() }
+            headlessControl = parsePort(args[idx + 1])
+            idx += 2
+        default:
+            usage()
+        }
     }
 }
 
-guard let chosenSide = side else { usage() }
+guard let chosenSide = side, let resolvedKeyPath = keyPath else { usage() }
 
 do {
-    let keyURL = URL(fileURLWithPath: keyPath)
+    let keyURL = URL(fileURLWithPath: resolvedKeyPath)
     let attrs = try FileManager.default.attributesOfItem(atPath: keyURL.path)
     guard attrs[.type] as? FileAttributeType == .typeRegular,
           let perms = attrs[.posixPermissions] as? NSNumber, perms.intValue & 0o077 == 0,
@@ -232,12 +286,51 @@ do {
         headlessTestControlPort: headlessControl
     )
 
-    let controller = PeerController(side: chosenSide)
+    let initialPeerEdge: PeerEdge
+    let initialLayoutVersion: UInt64
+    if let explicit = explicitPeerEdge {
+        initialPeerEdge = explicit
+        initialLayoutVersion = UInt64(max(1.0, Date().timeIntervalSince1970 * 1000.0))
+    } else if let saved = existingSaved, saved.side == chosenSide.description {
+        initialPeerEdge = saved.peerEdge
+        initialLayoutVersion = saved.layoutVersion
+    } else {
+        initialPeerEdge = PeerEdge.defaultFor(side: chosenSide)
+        initialLayoutVersion = 0
+    }
+
+    var savedRecord = PeerSavedConfig(
+        keyPath: resolvedKeyPath,
+        side: chosenSide.description,
+        peerHost: peerHost,
+        peerName: peerName ?? existingSaved?.peerName,
+        udpListenPort: udpListenPort,
+        udpPeerPort: udpPeerPort ?? udpListenPort,
+        bleUUID: bleUUID?.uuidString,
+        bleBatchMs: bleBatchMs,
+        wifiOnly: wifiOnly,
+        peerEdge: initialPeerEdge,
+        layoutVersion: initialLayoutVersion
+    )
+    if headlessControl == nil && !loadedFromSavedConfig {
+        savedRecord.save()
+    }
+
+    let controller = PeerController(side: chosenSide, peerEdge: initialPeerEdge, layoutVersion: initialLayoutVersion)
     let transport = DualTransport(config: config)
     var macHID: MacHID?
     var headless: HeadlessDriver?
+    var uiController: PeerUIController?
 
     controller.onNetSend = { [weak transport] intent in transport?.send(intent) }
+    controller.onLayoutChanged = { edge, ver in
+        peerLog("Layout updated: peer is now at \(edge) (ver=\(ver))")
+        if headlessControl == nil {
+            savedRecord.peerEdge = edge
+            savedRecord.layoutVersion = ver
+            savedRecord.save()
+        }
+    }
     transport.queryLocalScreen = { [weak controller] in controller?.localScreen ?? .defaultBounds }
     transport.queryCurrentEpoch = { [weak controller] in controller?.currentEpoch ?? 0 }
     transport.onPeerPresenceChanged = { [weak controller] connected, screen, epoch in
@@ -258,7 +351,8 @@ do {
     } else {
         let hid = MacHID(controller: controller)
         controller.onHostAction = { [weak hid] action in hid?.perform(action) }
-        guard hid.start() else { exit(EXIT_FAILURE) }
+        let hidStarted = hid.start(prompt: true)
+        if !hidStarted && disableUI { exit(EXIT_FAILURE) }
         macHID = hid
     }
 
@@ -272,7 +366,7 @@ do {
     }
     usr1.resume()
 
-    // Safe cleanup on SIGINT / SIGTERM: notify peer, flush briefly, and ALWAYS restore local cursor!
+    // Safe cleanup on SIGINT / SIGTERM / Quit: notify peer, flush briefly, and ALWAYS restore local cursor!
     let shutdown: () -> Void = {
         controller.emergencyRelease()
         macHID?.stop()
@@ -290,9 +384,27 @@ do {
     sigTerm.setEventHandler(handler: shutdown)
     sigTerm.resume()
 
-    peerLog("DeskflowPeer (\(chosenSide)) running")
-    withExtendedLifetime((controller, transport, macHID, headless, usr1, sigInt, sigTerm)) {
-        RunLoop.main.run()
+    peerLog("DeskflowPeer (\(chosenSide), peerEdge=\(controller.peerEdge)) running")
+    if headlessControl == nil && !disableUI {
+        let app = NSApplication.shared
+        let ui = PeerUIController(
+            controller: controller,
+            transport: transport,
+            macHID: macHID,
+            peerDisplayName: savedRecord.peerName,
+            showWindowOnLaunch: showUI,
+            onQuitRequested: shutdown
+        )
+        controller.onStateChanged = { [weak ui] in ui?.notifyStateChanged() }
+        app.delegate = ui
+        uiController = ui
+        withExtendedLifetime((controller, transport, macHID, headless, uiController, usr1, sigInt, sigTerm)) {
+            app.run()
+        }
+    } else {
+        withExtendedLifetime((controller, transport, macHID, headless, usr1, sigInt, sigTerm)) {
+            RunLoop.main.run()
+        }
     }
 } catch {
     peerLog("Cannot start DeskflowPeer: \(error)")
