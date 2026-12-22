@@ -36,6 +36,7 @@ enum NetSend: Equatable {
     case scroll(PeerMessage)
     case reliable(eventSeq: UInt64, message: PeerMessage)
     case ack(ackEventSeq: UInt64, lastMoveSeq: UInt64)
+    case preWakeWiFi
 }
 
 struct ScreenBounds: Equatable {
@@ -108,6 +109,7 @@ final class PeerController {
     private(set) var layoutVersion: UInt64
     private var preferredInitialEdge: PeerEdge
     private var hasExplicit2DOffset: Bool
+    private var cachedSeams: [SharedSeam] = []
 
     var isSharingPaused: Bool = false {
         didSet {
@@ -143,6 +145,8 @@ final class PeerController {
     private var lastAppliedScrollSeq: UInt64 = 0
     private var expectedReliableSeq: UInt64 = 1
     private var pendingReliable: [UInt64: ReliableEvent] = [:]
+    // Buffers latest mouseMove if it beats `.enter` on Wi-Fi UDP by a few ms so crossing never drops/snaps back.
+    private var pendingFutureMove: (epoch: UInt64, moveSeq: UInt64, x16: Int32, y16: Int32, buttons: UInt8, flags: UInt64, lane: Lane)?
 
     // Track held remote inputs while `.controlledByRemote` so reclaim/leave/disconnect
     // ALWAYS releases every held button/key/modifier/scroll gesture cleanly.
@@ -217,6 +221,7 @@ final class PeerController {
             self.peerOffsetY = preset.1
             self.hasExplicit2DOffset = false
         }
+        self.rebuildCachedSeams()
     }
 
     /// Approximate cardinal edge of Peer's primary display relative to Local's primary display.
@@ -232,14 +237,17 @@ final class PeerController {
         }
     }
 
-    /// Computes exact active crossing seam segments in local coordinates (used by GUI & diagnostics).
+    /// Returns cached active crossing seam segments in local coordinates (zero-alloc on 120Hz hot path).
     func sharedSeams() -> [SharedSeam] {
+        cachedSeams
+    }
+
+    private func rebuildCachedSeams() {
         var result: [SharedSeam] = []
         let peerInLocal = peerDisplays.map { $0.translated(dx: peerOffsetX, dy: peerOffsetY) }
         let tol = 12.0
         for l in localDisplays {
             for p in peerInLocal {
-                // Vertical seam: peer on right of local
                 if abs(p.minX - l.maxX) <= tol {
                     let y1 = max(l.minY, p.minY)
                     let y2 = min(l.maxY, p.maxY)
@@ -247,7 +255,6 @@ final class PeerController {
                         result.append(SharedSeam(isVerticalSeam: true, x1: l.maxX, y1: y1, x2: l.maxX, y2: y2))
                     }
                 }
-                // Vertical seam: peer on left of local
                 if abs(p.maxX - l.minX) <= tol {
                     let y1 = max(l.minY, p.minY)
                     let y2 = min(l.maxY, p.maxY)
@@ -256,7 +263,6 @@ final class PeerController {
                     }
                 }
                 if allowVerticalCrossing {
-                    // Horizontal seam: peer above local
                     if abs(p.maxY - l.minY) <= tol {
                         let x1 = max(l.minX, p.minX)
                         let x2 = min(l.maxX, p.maxX)
@@ -264,7 +270,6 @@ final class PeerController {
                             result.append(SharedSeam(isVerticalSeam: false, x1: x1, y1: l.minY, x2: x2, y2: l.minY))
                         }
                     }
-                    // Horizontal seam: peer below local
                     if abs(p.minY - l.maxY) <= tol {
                         let x1 = max(l.minX, p.minX)
                         let x2 = min(l.maxX, p.maxX)
@@ -275,7 +280,7 @@ final class PeerController {
                 }
             }
         }
-        return result
+        cachedSeams = result
     }
 
     // MARK: - 2D Geometry & Snapping
@@ -487,6 +492,7 @@ final class PeerController {
             peerOffsetX = preset.0
             peerOffsetY = preset.1
         }
+        rebuildCachedSeams()
         if peerConnected {
             sendReliable(.setDisplays(displays: localDisplays))
         }
@@ -518,6 +524,7 @@ final class PeerController {
                 peerOffsetX = preset.0
                 peerOffsetY = preset.1
             }
+            rebuildCachedSeams()
         }
         if state == .local {
             adoptEpoch(peerEpoch)
@@ -557,6 +564,7 @@ final class PeerController {
         if let allowVertical { allowVerticalCrossing = allowVertical }
         hasExplicit2DOffset = true
         layoutVersion = newVersion
+        rebuildCachedSeams()
 
         let ox16 = Int16(max(-32000, min(32000, Int(peerOffsetX.rounded()))))
         let oy16 = Int16(max(-32000, min(32000, Int(peerOffsetY.rounded()))))
@@ -596,6 +604,7 @@ final class PeerController {
         lastAppliedScrollSeq = 0
         expectedReliableSeq = 1
         pendingReliable.removeAll()
+        pendingFutureMove = nil
     }
 
     func emergencyRelease() {
@@ -837,6 +846,11 @@ final class PeerController {
                   isDragEvent != true, localHeldButtons.isEmpty else { return false }
             guard let (entryX, entryY) = findCrossOutTarget(localX: localX, localY: localY,
                                                             deltaX: deltaX, deltaY: deltaY) else {
+                // Predictive pre-edge Wi-Fi radio wakeup: if cursor is within 240pt of a crossing seam
+                // and heading toward it, wake both Macs out of 802.11 Power Save Mode BEFORE crossing!
+                if isApproachingCrossingSeam(localX: localX, localY: localY, deltaX: deltaX, deltaY: deltaY) {
+                    onNetSend?(.preWakeWiFi)
+                }
                 return false
             }
             enterRemote(peerEntryX: entryX, peerEntryY: entryY, nowNs: nowNs)
@@ -992,6 +1006,28 @@ final class PeerController {
 
     // MARK: - Control Transitions
 
+    private func isApproachingCrossingSeam(localX: Double, localY: Double, deltaX: Double, deltaY: Double) -> Bool {
+        let zone = 240.0
+        for seam in sharedSeams() {
+            if seam.isVerticalSeam {
+                guard localY >= seam.y1 - 240 && localY <= seam.y2 + 240 else { continue }
+                let dist = seam.x1 - localX
+                if (dist > 1.5 && dist <= zone && deltaX > 0) ||
+                   (dist < -1.5 && dist >= -zone && deltaX < 0) {
+                    return true
+                }
+            } else {
+                guard localX >= seam.x1 - 2 && localX <= seam.x2 + 2 else { continue }
+                let dist = seam.y1 - localY
+                if (dist > 1.5 && dist <= zone && deltaY > 0) ||
+                   (dist < -1.5 && dist >= -zone && deltaY < 0) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     private func enterRemote(peerEntryX: Double, peerEntryY: Double, nowNs: UInt64) {
         bumpEpoch()
         controlSwitches += 1
@@ -1003,8 +1039,9 @@ final class PeerController {
         remoteY = cy
         localButtonsMask = 0
 
-        onHostAction?(.captureLocalCursor(hide: true))
+        // Send `.enter` over Wi-Fi + BLE FIRST (0.05ms) BEFORE running local cursor-hide IPC!
         sendReliable(.enter(epoch: currentEpoch, x16: toCoord16(remoteX), y16: toCoord16(remoteY)))
+        onHostAction?(.captureLocalCursor(hide: true))
         onStateChanged?()
     }
 
@@ -1043,14 +1080,24 @@ final class PeerController {
                     peerOffsetX = preset.0
                     peerOffsetY = preset.1
                 }
+                rebuildCachedSeams()
             }
             if state == .local {
                 adoptEpoch(peerEpoch)
             }
 
         case .mouseMove(let epoch, let moveSeq, let x16, let y16, let buttons, let flags):
-            guard state == .controlledByRemote, epoch == currentEpoch else {
-                movesDroppedStale += 1
+            if state != .controlledByRemote || epoch != currentEpoch {
+                // If this mouseMove belongs to a strictly newer epoch (beat `.enter` by a few ms on UDP),
+                // buffer the latest position so `.enter` immediately jumps to it instead of snapping back!
+                if epoch > currentEpoch {
+                    if pendingFutureMove == nil || epoch > pendingFutureMove!.epoch ||
+                        (epoch == pendingFutureMove!.epoch && moveSeq > pendingFutureMove!.moveSeq) {
+                        pendingFutureMove = (epoch, moveSeq, x16, y16, buttons, flags, lane)
+                    }
+                } else {
+                    movesDroppedStale += 1
+                }
                 return
             }
             if epoch == lastAppliedMoveEpoch && moveSeq <= lastAppliedMoveSeq {
@@ -1126,9 +1173,25 @@ final class PeerController {
             lastAppliedMoveSeq = 0
             lastAppliedScrollEpoch = currentEpoch
             lastAppliedScrollSeq = 0
-            lastRemoteX = entryX
-            lastRemoteY = entryY
-            onHostAction?(.injectMouseMove(x: entryX, y: entryY, buttonsMask: 0, flags: 0))
+
+            // If a newer mouseMove for this exact epoch beat `.enter` over UDP, apply it immediately!
+            if let buffered = pendingFutureMove, buffered.epoch == currentEpoch {
+                pendingFutureMove = nil
+                lastAppliedMoveSeq = buffered.moveSeq
+                movesApplied += 1
+                movesFirstByLane[buffered.lane, default: 0] += 1
+                let (bx, by) = clampToNearestLocal(fromCoord16(buffered.x16), fromCoord16(buffered.y16), inset: 0)
+                lastRemoteX = bx
+                lastRemoteY = by
+                onHostAction?(.injectMouseMove(x: bx, y: by, buttonsMask: buffered.buttons, flags: buffered.flags & kStandardModifierFlagsMask))
+            } else {
+                if let buffered = pendingFutureMove, buffered.epoch <= currentEpoch {
+                    pendingFutureMove = nil
+                }
+                lastRemoteX = entryX
+                lastRemoteY = entryY
+                onHostAction?(.injectMouseMove(x: entryX, y: entryY, buttonsMask: 0, flags: 0))
+            }
             onStateChanged?()
 
         case .leave(let epoch, _, _):
@@ -1184,6 +1247,7 @@ final class PeerController {
             allowVerticalCrossing = allowVert
             hasExplicit2DOffset = true
             layoutVersion = newVersion
+            rebuildCachedSeams()
             onLayoutChanged?(ox, oy, allowVert, newVersion)
             onStateChanged?()
 
@@ -1198,6 +1262,7 @@ final class PeerController {
                 peerOffsetX = preset.0
                 peerOffsetY = preset.1
             }
+            rebuildCachedSeams()
             onStateChanged?()
         }
     }

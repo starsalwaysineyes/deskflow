@@ -594,6 +594,7 @@ final class PeerUIController: NSObject, NSApplicationDelegate {
     private var windowController: PeerWindowController?
     private var refreshTimer: Timer?
     private var axRetryTimer: Timer?
+    private var uiRefreshPending = false
 
     private let menuStatusItem = NSMenuItem(title: "状态: 初始化中…", action: nil, keyEquivalent: "")
     private let menuLayoutItem = NSMenuItem(title: "布局: —", action: nil, keyEquivalent: "")
@@ -648,7 +649,14 @@ final class PeerUIController: NSObject, NSApplicationDelegate {
     }
 
     func notifyStateChanged() {
-        refreshUI()
+        // Defer & coalesce AppKit updates off the CGEventTap hot path so screen crossing never stalls!
+        guard !uiRefreshPending else { return }
+        uiRefreshPending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.uiRefreshPending = false
+            self.refreshUI()
+        }
     }
 
     private func setupMenuBar() {

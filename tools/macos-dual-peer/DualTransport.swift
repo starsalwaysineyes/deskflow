@@ -72,6 +72,7 @@ final class DualTransport: NSObject {
     private var peerLastSeenNs: UInt64 = 0
     private var wifiLastSeenNs: UInt64 = 0
     private var bleLastSeenNs: UInt64 = 0
+    private var lastPreWakeNs: UInt64 = 0
     private var peerOnline = false
 
     // Monotonic per-session AEAD sequence counters (reset cleanly on new ephemeral sessionCipher)
@@ -261,6 +262,17 @@ final class DualTransport: NSObject {
             let nowNs = peerNowNs()
             if wifiLastSeenNs == 0 || (nowNs >= wifiLastSeenNs && (nowNs - wifiLastSeenNs) > 40_000_000) {
                 sendBLESession(msg)
+            }
+
+        case .preWakeWiFi:
+            // Wake both Macs' Wi-Fi NICs out of 802.11 Power Save Mode before cursor hits the seam.
+            // Only fires if Wi-Fi has been quiet >120ms and at most once per 220ms (zero BLE airtime).
+            let nowNs = peerNowNs()
+            guard nowNs >= lastPreWakeNs && (nowNs - lastPreWakeNs) >= 220_000_000 else { return }
+            guard wifiLastSeenNs == 0 || (nowNs >= wifiLastSeenNs && (nowNs - wifiLastSeenNs) >= 120_000_000) else { return }
+            lastPreWakeNs = nowNs
+            if let activeSalt = peerSalt {
+                sendHello(on: .wifi, echoSalt: activeSalt)
             }
         }
     }

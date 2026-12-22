@@ -344,5 +344,24 @@ struct PeerUnitTests {
         t += 200_000_000
         let blockedUp = aurora.handleLocalMouseMove(localX: 1600, localY: 0.5, deltaX: 0, deltaY: -5, flags: 0, nowNs: t)
         precondition(!blockedUp && aurora.state == .local)
+
+        // 8. Predictive pre-edge Wi-Fi wakeup fires when approaching seam within 240pt, NOT when moving away!
+        aSent.removeAll()
+        _ = aurora.handleLocalMouseMove(localX: 1900, localY: 500, deltaX: 10, deltaY: 0, flags: 0, nowNs: t + 10_000_000)
+        precondition(aSent.contains(.preWakeWiFi), "Expected preWakeWiFi when approaching right seam")
+        aSent.removeAll()
+        _ = aurora.handleLocalMouseMove(localX: 1900, localY: 500, deltaX: -10, deltaY: 0, flags: 0, nowNs: t + 20_000_000)
+        precondition(!aSent.contains(.preWakeWiFi), "Should NOT preWakeWiFi when moving away from seam")
+
+        // 9. Out-of-order mouseMove arriving BEFORE .enter for a newer epoch is buffered and applied cleanly!
+        shiuing.resetForNewSession()
+        sActions.removeAll()
+        shiuing.handleRemoteMessage(.mouseMove(epoch: 5, moveSeq: 2, x16: toCoord16(65), y16: toCoord16(300), buttonsMask: 0, flags: 0), lane: .wifi)
+        precondition(shiuing.state == .local) // Must NOT enter prematurely before reliable .enter!
+        shiuing.handleRemoteMessage(.reliable(eventSeq: 1, ackEventSeq: 0, event: .enter(epoch: 5, x16: toCoord16(4), y16: toCoord16(300))), lane: .bluetooth)
+        precondition(shiuing.state == .controlledByRemote)
+        precondition(sActions.contains {
+            if case .injectMouseMove(let x, _, _, _) = $0 { return abs(x - 65.0) < 1.0 } else { return false }
+        }, "Buffered mouseMove(x=65) should take effect immediately on .enter without snapping back to x=4!")
     }
 }

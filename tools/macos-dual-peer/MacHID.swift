@@ -11,21 +11,44 @@ import IOKit.pwr_mgt
 /// input with zero loopback or infinite ping-pong.
 private let kInjectedEventMagic: Int64 = 0x4446_5045_4552_0001
 
-/// Dynamic lookup for macOS private cursor-in-background helper (same idiom as Deskflow OSXComputer.mm).
-private enum BackgroundCursor {
+/// Dynamic lookup for macOS private cursor-in-background helper and global warp suppression
+/// controls (same idiom as Deskflow OSXComputer.mm).
+/// CRITICAL: `CGWarpMouseCursorPosition` uses macOS's GLOBAL suppression interval (default 0.25s = 250ms),
+/// NOT a per-CGEventSource property! Without zeroing global suppression, every screen-edge crossing
+/// freezes local trackpad/mouse hardware input for 250ms.
+private enum CoreGraphicsHelpers {
     typealias DefaultConnFn = @convention(c) () -> UInt32
     typealias SetPropFn = @convention(c) (UInt32, UInt32, CFString, CFTypeRef) -> Int32
+    typealias SetSuppIntervalFn = @convention(c) (CFTimeInterval) -> CGError
+    typealias SetSuppFilterFn = @convention(c) (UInt32, UInt32) -> CGError
 
     private static let handle = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY)
     private static let defaultConn: DefaultConnFn? = handle.flatMap { dlsym($0, "_CGSDefaultConnection") }
         .map { unsafeBitCast($0, to: DefaultConnFn.self) }
     private static let setProp: SetPropFn? = handle.flatMap { dlsym($0, "CGSSetConnectionProperty") }
         .map { unsafeBitCast($0, to: SetPropFn.self) }
+    private static let setSuppInterval: SetSuppIntervalFn? = handle.flatMap { dlsym($0, "CGSetLocalEventsSuppressionInterval") }
+        .map { unsafeBitCast($0, to: SetSuppIntervalFn.self) }
+    private static let setSuppFilter: SetSuppFilterFn? = handle.flatMap {
+        dlsym($0, "CGSetLocalEventsFilterDuringSuppressionState") ?? dlsym($0, "CGSetLocalEventsFilterDuringSupressionState")
+    }.map { unsafeBitCast($0, to: SetSuppFilterFn.self) }
 
-    static func enableInBackground() {
+    static func enableCursorInBackground() {
         guard let connFn = defaultConn, let propFn = setProp else { return }
         let cid = connFn()
         _ = propFn(cid, cid, "SetsCursorInBackground" as CFString, kCFBooleanTrue)
+    }
+
+    static func disableGlobalWarpSuppression() {
+        // Permit all local mouse/keyboard/system events during any suppression state
+        // (mask 0x07 = mouse | keyboard | systemDefined; state 0 = suppressionInterval, 1 = remoteMouseDrag)
+        if let filterFn = setSuppFilter {
+            _ = filterFn(0x0000_0007, 0)
+            _ = filterFn(0x0000_0007, 1)
+        }
+        if let intervalFn = setSuppInterval {
+            _ = intervalFn(0.0)
+        }
     }
 }
 
@@ -41,6 +64,7 @@ final class MacHID {
     private var lastInjectedPos: CGPoint?
     private var lastActivityWakeNs: UInt64 = 0
     private var activityAssertionID: IOPMAssertionID = 0
+    private let powerQueue = DispatchQueue(label: "org.deskflow.peer.power", qos: .utility)
 
     init(controller: PeerController) {
         self.controller = controller
@@ -150,6 +174,10 @@ final class MacHID {
             displayCallbackRegistered = true
         }
 
+        // Configure once at startup so crossing transitions do zero extra CGS IPC and zero 250ms warp freeze.
+        CoreGraphicsHelpers.enableCursorInBackground()
+        CoreGraphicsHelpers.disableGlobalWarpSuppression()
+
         let b = controller.localScreen
         isActive = true
         peerLog("CGEventTap active (desktop \(Int(b.width))x\(Int(b.height)) @(\(Int(b.originX)),\(Int(b.originY))); emergency release: Ctrl+Opt+Cmd+Esc)")
@@ -183,12 +211,12 @@ final class MacHID {
     }
 
     func restoreCursorAndMouse() {
+        CoreGraphicsHelpers.disableGlobalWarpSuppression()
         if mouseDissociated {
             CGAssociateMouseAndMouseCursorPosition(1)
             mouseDissociated = false
         }
         if cursorHidden {
-            BackgroundCursor.enableInBackground()
             CGDisplayShowCursor(CGMainDisplayID())
             cursorHidden = false
         }
@@ -196,11 +224,17 @@ final class MacHID {
 
     private func noteRemoteUserActivity() {
         let nowNs = peerNowNs()
-        // Rate-limit display wake assertions to once every 2 seconds.
+        // Rate-limit display wake assertions to once every 2 seconds, and ALWAYS run off-main
+        // so synchronous powerd Mach IPC never stalls the first injected frame at screen crossing!
         guard nowNs >= lastActivityWakeNs && (nowNs - lastActivityWakeNs) >= 2_000_000_000 else { return }
         lastActivityWakeNs = nowNs
-        IOPMAssertionDeclareUserActivity("DeskflowPeer remote input" as CFString,
-                                         kIOPMUserActiveLocal, &activityAssertionID)
+        powerQueue.async { [weak self] in
+            guard let self else { return }
+            var id = self.activityAssertionID
+            IOPMAssertionDeclareUserActivity("DeskflowPeer remote input" as CFString,
+                                             kIOPMUserActiveLocal, &id)
+            self.activityAssertionID = id
+        }
     }
 
     // MARK: - HostAction Execution
@@ -209,29 +243,30 @@ final class MacHID {
         switch action {
         case .captureLocalCursor(let hide):
             // Hide cursor BEFORE dissociating mouse (matches Deskflow OSXComputer::leave():
-            // hiding can re-associate the cursor on macOS).
+            // hiding can re-associate the cursor on macOS). Avoid CGWarpMouseCursorPosition here
+            // completely so crossing out never triggers macOS's 250ms warp hesitation!
+            CoreGraphicsHelpers.disableGlobalWarpSuppression()
             if hide && !cursorHidden {
-                BackgroundCursor.enableInBackground()
                 CGDisplayHideCursor(CGMainDisplayID())
                 cursorHidden = true
             }
-            let bounds = CGDisplayBounds(CGMainDisplayID())
-            let anchor = CGPoint(x: bounds.midX, y: bounds.midY)
-            CGWarpMouseCursorPosition(anchor)
             CGAssociateMouseAndMouseCursorPosition(0)
             mouseDissociated = true
 
         case .releaseLocalCursor(let warpX, let warpY):
+            // Zero global warp suppression before and after warping so returning local cursor
+            // moves smoothly on the very first 120Hz frame with zero 250ms freeze!
+            CoreGraphicsHelpers.disableGlobalWarpSuppression()
             CGWarpMouseCursorPosition(CGPoint(x: warpX, y: warpY))
             if mouseDissociated {
                 CGAssociateMouseAndMouseCursorPosition(1)
                 mouseDissociated = false
             }
             if cursorHidden {
-                BackgroundCursor.enableInBackground()
                 CGDisplayShowCursor(CGMainDisplayID())
                 cursorHidden = false
             }
+            CoreGraphicsHelpers.disableGlobalWarpSuppression()
 
         case .injectMouseMove(let x, let y, let buttonsMask, let flags):
             noteRemoteUserActivity()
