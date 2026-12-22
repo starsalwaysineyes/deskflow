@@ -21,7 +21,7 @@ enum ControlState: Equatable, CustomStringConvertible {
 /// Platform actions emitted by `PeerController` so the entire bidirectional state machine
 /// can be unit-tested deterministically without Quartz/CoreGraphics.
 enum HostAction: Equatable {
-    case captureLocalCursor(hide: Bool)
+    case captureLocalCursor(hide: Bool, parkX: Double, parkY: Double)
     case releaseLocalCursor(warpX: Double, warpY: Double)
     case injectMouseMove(x: Double, y: Double, buttonsMask: UInt8, flags: UInt64)
     case injectMouseButton(button: MouseButton, isDown: Bool, clickCount: UInt8, x: Double, y: Double, flags: UInt64)
@@ -685,9 +685,10 @@ final class PeerController {
     }
 
     /// Determines if local mouse movement crosses an actual outer boundary into an adjacent peer display.
-    /// Returns the exact entry coordinate `(peerX, peerY)` in PEER's native coordinate space.
+    /// Returns both the peer entry coordinate `(peerX, peerY)` and the exact local edge point `(parkX, parkY)`
+    /// so fast external mouse flicks visually reach the exact crossing edge before hiding.
     private func findCrossOutTarget(localX: Double, localY: Double,
-                                    deltaX: Double, deltaY: Double) -> (Double, Double)? {
+                                    deltaX: Double, deltaY: Double) -> (peerX: Double, peerY: Double, parkX: Double, parkY: Double)? {
         let curDisp = localDisplays.first(where: { $0.contains(localX, localY, margin: 2.0) })
             ?? localDisplays.min(by: { $0.distanceSquared(to: localX, localY) < $1.distanceSquared(to: localX, localY) })
             ?? .defaultDisplay
@@ -698,6 +699,7 @@ final class PeerController {
         // 1. Right edge of curDisp
         if localX >= curDisp.maxX - 1.5 && deltaX > 0 &&
             !pointInAny(curDisp.maxX + 2.0, localY, displays: localDisplays) {
+            let (pkX, pkY) = curDisp.clamped(curDisp.maxX - 1.0, localY + deltaY)
             let facing = peerDisplays.filter { abs(($0.minX + peerOffsetX) - curDisp.maxX) <= seamTol }
             if let direct = facing.first(where: {
                 let py = localY - peerOffsetY
@@ -705,7 +707,7 @@ final class PeerController {
             }) {
                 let (_, cy) = direct.clamped(direct.minX + 3.0, localY - peerOffsetY + deltaY)
                 let (cx, _) = direct.clamped(direct.minX + 3.0 + max(0, deltaX), cy)
-                return (cx, cy)
+                return (cx, cy, pkX, pkY)
             }
             if let near = facing.min(by: {
                 $0.distanceSquared(to: $0.minX, localY - peerOffsetY) < $1.distanceSquared(to: $1.minX, localY - peerOffsetY)
@@ -713,7 +715,7 @@ final class PeerController {
                 let dist = sqrt(near.distanceSquared(to: near.minX, localY - peerOffsetY))
                 if dist <= cornerTol {
                     let (cx, cy) = near.clamped(near.minX + 3.0 + max(0, deltaX), localY - peerOffsetY)
-                    return (cx, cy)
+                    return (cx, cy, pkX, pkY)
                 }
             }
         }
@@ -721,6 +723,7 @@ final class PeerController {
         // 2. Left edge of curDisp
         if localX <= curDisp.minX + 1.5 && deltaX < 0 &&
             !pointInAny(curDisp.minX - 2.0, localY, displays: localDisplays) {
+            let (pkX, pkY) = curDisp.clamped(curDisp.minX, localY + deltaY)
             let facing = peerDisplays.filter { abs(($0.maxX + peerOffsetX) - curDisp.minX) <= seamTol }
             if let direct = facing.first(where: {
                 let py = localY - peerOffsetY
@@ -728,7 +731,7 @@ final class PeerController {
             }) {
                 let (_, cy) = direct.clamped(direct.maxX - 4.0, localY - peerOffsetY + deltaY)
                 let (cx, _) = direct.clamped(direct.maxX - 4.0 + min(0, deltaX), cy)
-                return (cx, cy)
+                return (cx, cy, pkX, pkY)
             }
             if let near = facing.min(by: {
                 $0.distanceSquared(to: $0.maxX, localY - peerOffsetY) < $1.distanceSquared(to: $1.maxX, localY - peerOffsetY)
@@ -736,7 +739,7 @@ final class PeerController {
                 let dist = sqrt(near.distanceSquared(to: near.maxX, localY - peerOffsetY))
                 if dist <= cornerTol {
                     let (cx, cy) = near.clamped(near.maxX - 4.0 + min(0, deltaX), localY - peerOffsetY)
-                    return (cx, cy)
+                    return (cx, cy, pkX, pkY)
                 }
             }
         }
@@ -745,6 +748,7 @@ final class PeerController {
             // 3. Top edge of curDisp (strict horizontal overlap so menu bar outside overhang never crosses)
             if localY <= curDisp.minY + 1.5 && deltaY < 0 &&
                 !pointInAny(localX, curDisp.minY - 2.0, displays: localDisplays) {
+                let (pkX, pkY) = curDisp.clamped(localX + deltaX, curDisp.minY)
                 let facing = peerDisplays.filter { abs(($0.maxY + peerOffsetY) - curDisp.minY) <= seamTol }
                 if let direct = facing.first(where: {
                     let px = localX - peerOffsetX
@@ -752,13 +756,14 @@ final class PeerController {
                 }) {
                     let (cx, _) = direct.clamped(localX - peerOffsetX + deltaX, direct.maxY - 4.0)
                     let (_, cy) = direct.clamped(cx, direct.maxY - 4.0 + min(0, deltaY))
-                    return (cx, cy)
+                    return (cx, cy, pkX, pkY)
                 }
             }
 
             // 4. Bottom edge of curDisp (strict horizontal overlap)
             if localY >= curDisp.maxY - 1.5 && deltaY > 0 &&
                 !pointInAny(localX, curDisp.maxY + 2.0, displays: localDisplays) {
+                let (pkX, pkY) = curDisp.clamped(localX + deltaX, curDisp.maxY - 1.0)
                 let facing = peerDisplays.filter { abs(($0.minY + peerOffsetY) - curDisp.maxY) <= seamTol }
                 if let direct = facing.first(where: {
                     let px = localX - peerOffsetX
@@ -766,7 +771,7 @@ final class PeerController {
                 }) {
                     let (cx, _) = direct.clamped(localX - peerOffsetX + deltaX, direct.minY + 3.0)
                     let (_, cy) = direct.clamped(cx, direct.minY + 3.0 + max(0, deltaY))
-                    return (cx, cy)
+                    return (cx, cy, pkX, pkY)
                 }
             }
         }
@@ -775,9 +780,11 @@ final class PeerController {
     }
 
     /// Checks if stepping to `(candX, candY)` outside `peerDisplays` returns cleanly to an adjacent local display.
+    /// Also returns the exact peer edge exit coordinate `(peerExitX, peerExitY)` so fast flicks back
+    /// leave the peer's pointer parked neatly flush at the crossing edge instead of stranded mid-screen.
     private func findReturnToLocalTarget(curPeerDisp: DisplayRect,
                                          candX: Double, candY: Double,
-                                         deltaX: Double, deltaY: Double) -> (Double, Double)? {
+                                         deltaX: Double, deltaY: Double) -> (localX: Double, localY: Double, peerExitX: Double, peerExitY: Double)? {
         let lx = candX + peerOffsetX
         let ly = candY + peerOffsetY
         let seamTol = 12.0
@@ -785,46 +792,55 @@ final class PeerController {
 
         // Stepped past left edge of curPeerDisp
         if candX < curPeerDisp.minX && deltaX < 0 {
+            let (peX, peY) = curPeerDisp.clamped(curPeerDisp.minX, candY)
             let seamX = curPeerDisp.minX + peerOffsetX
             let facing = localDisplays.filter { abs($0.maxX - seamX) <= seamTol }
             if let direct = facing.first(where: { ly >= $0.minY - 2.0 && ly <= $0.maxY + 2.0 }) {
                 let (rx, ry) = direct.clamped(direct.maxX - 6.0, ly)
-                return (rx, ry)
+                return (rx, ry, peX, peY)
             }
             if let near = facing.min(by: { $0.distanceSquared(to: $0.maxX, ly) < $1.distanceSquared(to: $1.maxX, ly) }),
                sqrt(near.distanceSquared(to: near.maxX, ly)) <= cornerTol {
-                return near.clamped(near.maxX - 6.0, ly)
+                let (rx, ry) = near.clamped(near.maxX - 6.0, ly)
+                return (rx, ry, peX, peY)
             }
         }
 
         // Stepped past right edge of curPeerDisp
         if candX > curPeerDisp.maxX - 1.0 && deltaX > 0 {
+            let (peX, peY) = curPeerDisp.clamped(curPeerDisp.maxX - 1.0, candY)
             let seamX = curPeerDisp.maxX + peerOffsetX
             let facing = localDisplays.filter { abs($0.minX - seamX) <= seamTol }
             if let direct = facing.first(where: { ly >= $0.minY - 2.0 && ly <= $0.maxY + 2.0 }) {
-                return direct.clamped(direct.minX + 6.0, ly)
+                let (rx, ry) = direct.clamped(direct.minX + 6.0, ly)
+                return (rx, ry, peX, peY)
             }
             if let near = facing.min(by: { $0.distanceSquared(to: $0.minX, ly) < $1.distanceSquared(to: $1.minX, ly) }),
                sqrt(near.distanceSquared(to: near.minX, ly)) <= cornerTol {
-                return near.clamped(near.minX + 6.0, ly)
+                let (rx, ry) = near.clamped(near.minX + 6.0, ly)
+                return (rx, ry, peX, peY)
             }
         }
 
         if allowVerticalCrossing {
             // Stepped past bottom edge of curPeerDisp
             if candY > curPeerDisp.maxY - 1.0 && deltaY > 0 {
+                let (peX, peY) = curPeerDisp.clamped(candX, curPeerDisp.maxY - 1.0)
                 let seamY = curPeerDisp.maxY + peerOffsetY
                 let facing = localDisplays.filter { abs($0.minY - seamY) <= seamTol }
                 if let direct = facing.first(where: { lx >= $0.minX - 2.0 && lx <= $0.maxX + 2.0 }) {
-                    return direct.clamped(lx, direct.minY + 6.0)
+                    let (rx, ry) = direct.clamped(lx, direct.minY + 6.0)
+                    return (rx, ry, peX, peY)
                 }
             }
             // Stepped past top edge of curPeerDisp
             if candY < curPeerDisp.minY && deltaY < 0 {
+                let (peX, peY) = curPeerDisp.clamped(candX, curPeerDisp.minY)
                 let seamY = curPeerDisp.minY + peerOffsetY
                 let facing = localDisplays.filter { abs($0.maxY - seamY) <= seamTol }
                 if let direct = facing.first(where: { lx >= $0.minX - 2.0 && lx <= $0.maxX + 2.0 }) {
-                    return direct.clamped(lx, direct.maxY - 6.0)
+                    let (rx, ry) = direct.clamped(lx, direct.maxY - 6.0)
+                    return (rx, ry, peX, peY)
                 }
             }
         }
@@ -844,8 +860,8 @@ final class PeerController {
             }
             guard peerConnected, !isSharingPaused, nowNs >= edgeCooldownUntilNs,
                   isDragEvent != true, localHeldButtons.isEmpty else { return false }
-            guard let (entryX, entryY) = findCrossOutTarget(localX: localX, localY: localY,
-                                                            deltaX: deltaX, deltaY: deltaY) else {
+            guard let target = findCrossOutTarget(localX: localX, localY: localY,
+                                                  deltaX: deltaX, deltaY: deltaY) else {
                 // Predictive pre-edge Wi-Fi radio wakeup: if cursor is within 240pt of a crossing seam
                 // and heading toward it, wake both Macs out of 802.11 Power Save Mode BEFORE crossing!
                 if isApproachingCrossingSeam(localX: localX, localY: localY, deltaX: deltaX, deltaY: deltaY) {
@@ -853,7 +869,8 @@ final class PeerController {
                 }
                 return false
             }
-            enterRemote(peerEntryX: entryX, peerEntryY: entryY, nowNs: nowNs)
+            enterRemote(peerEntryX: target.peerX, peerEntryY: target.peerY,
+                        localParkX: target.parkX, localParkY: target.parkY, nowNs: nowNs)
             return true
 
         case .controlledByRemote:
@@ -880,10 +897,11 @@ final class PeerController {
             } else {
                 // 2. Stepped outside peer displays: check return to local Mac (when not mid-drag).
                 if localButtonsMask == 0 && nowNs >= edgeCooldownUntilNs,
-                   let (retX, retY) = findReturnToLocalTarget(curPeerDisp: curPeerDisp,
-                                                              candX: candX, candY: candY,
-                                                              deltaX: deltaX, deltaY: deltaY) {
-                    leaveRemote(localReturnX: retX, localReturnY: retY, nowNs: nowNs)
+                   let ret = findReturnToLocalTarget(curPeerDisp: curPeerDisp,
+                                                     candX: candX, candY: candY,
+                                                     deltaX: deltaX, deltaY: deltaY) {
+                    leaveRemote(localReturnX: ret.localX, localReturnY: ret.localY,
+                                peerExitX: ret.peerExitX, peerExitY: ret.peerExitY, nowNs: nowNs)
                     return true
                 }
                 // 3. Outer wall of peer with no local screen beyond it: allow smooth corner sliding
@@ -1028,7 +1046,8 @@ final class PeerController {
         return false
     }
 
-    private func enterRemote(peerEntryX: Double, peerEntryY: Double, nowNs: UInt64) {
+    private func enterRemote(peerEntryX: Double, peerEntryY: Double,
+                             localParkX: Double, localParkY: Double, nowNs: UInt64) {
         bumpEpoch()
         controlSwitches += 1
         state = .controllingRemote
@@ -1041,17 +1060,18 @@ final class PeerController {
 
         // Send `.enter` over Wi-Fi + BLE FIRST (0.05ms) BEFORE running local cursor-hide IPC!
         sendReliable(.enter(epoch: currentEpoch, x16: toCoord16(remoteX), y16: toCoord16(remoteY)))
-        onHostAction?(.captureLocalCursor(hide: true))
+        onHostAction?(.captureLocalCursor(hide: true, parkX: localParkX, parkY: localParkY))
         onStateChanged?()
     }
 
-    private func leaveRemote(localReturnX: Double, localReturnY: Double, nowNs: UInt64) {
+    private func leaveRemote(localReturnX: Double, localReturnY: Double,
+                             peerExitX: Double, peerExitY: Double, nowNs: UInt64) {
         let leaveEpoch = currentEpoch
         state = .local
         localButtonsMask = 0
         edgeCooldownUntilNs = nowNs + 60_000_000
 
-        sendReliable(.leave(epoch: leaveEpoch, x16: toCoord16(remoteX), y16: toCoord16(remoteY)))
+        sendReliable(.leave(epoch: leaveEpoch, x16: toCoord16(peerExitX), y16: toCoord16(peerExitY)))
         onHostAction?(.releaseLocalCursor(warpX: localReturnX, warpY: localReturnY))
         onStateChanged?()
     }
@@ -1194,9 +1214,13 @@ final class PeerController {
             }
             onStateChanged?()
 
-        case .leave(let epoch, _, _):
+        case .leave(let epoch, let x16, let y16):
             guard state == .controlledByRemote, epoch == currentEpoch else { return }
             releaseHeldRemoteInputs()
+            // Move peer's cursor cleanly flush to the exit seam before releasing so fast flicks
+            // don't leave the remote cursor stranded ~100px short of the edge.
+            let (ex, ey) = clampToNearestLocal(fromCoord16(x16), fromCoord16(y16), inset: 0)
+            onHostAction?(.injectMouseMove(x: ex, y: ey, buttonsMask: 0, flags: 0))
             state = .local
             onStateChanged?()
 

@@ -217,7 +217,9 @@ final class MacHID {
             mouseDissociated = false
         }
         if cursorHidden {
+            CoreGraphicsHelpers.enableCursorInBackground()
             CGDisplayShowCursor(CGMainDisplayID())
+            CGAssociateMouseAndMouseCursorPosition(1)
             cursorHidden = false
         }
     }
@@ -241,15 +243,21 @@ final class MacHID {
 
     func perform(_ action: HostAction) {
         switch action {
-        case .captureLocalCursor(let hide):
-            // Hide cursor BEFORE dissociating mouse (matches Deskflow OSXComputer::leave():
-            // hiding can re-associate the cursor on macOS). Avoid CGWarpMouseCursorPosition here
-            // completely so crossing out never triggers macOS's 250ms warp hesitation!
+        case .captureLocalCursor(let hide, let parkX, let parkY):
+            // 1. Disable global warp suppression (0ms freeze!) and snap local cursor flush to the exact
+            //    crossing edge so fast external-mouse flicks never look stranded ~100px short of the edge.
             CoreGraphicsHelpers.disableGlobalWarpSuppression()
+            CGWarpMouseCursorPosition(CGPoint(x: parkX, y: parkY))
+            // 2. Re-assert SetsCursorInBackground (must run AFTER NSApplication initializes its CGS
+            //    connection!) and follow exact Deskflow OSXComputer::hideCursor() + leave() sequence:
+            //    HideCursor -> Associate(1) [fixes macOS cursor-not-hiding bug] -> Associate(0).
             if hide && !cursorHidden {
+                CoreGraphicsHelpers.enableCursorInBackground()
                 CGDisplayHideCursor(CGMainDisplayID())
+                CGAssociateMouseAndMouseCursorPosition(1)
                 cursorHidden = true
             }
+            CoreGraphicsHelpers.disableGlobalWarpSuppression()
             CGAssociateMouseAndMouseCursorPosition(0)
             mouseDissociated = true
 
@@ -258,13 +266,16 @@ final class MacHID {
             // moves smoothly on the very first 120Hz frame with zero 250ms freeze!
             CoreGraphicsHelpers.disableGlobalWarpSuppression()
             CGWarpMouseCursorPosition(CGPoint(x: warpX, y: warpY))
+            if cursorHidden {
+                CoreGraphicsHelpers.enableCursorInBackground()
+                CGDisplayShowCursor(CGMainDisplayID())
+                cursorHidden = false
+            }
             if mouseDissociated {
                 CGAssociateMouseAndMouseCursorPosition(1)
                 mouseDissociated = false
-            }
-            if cursorHidden {
-                CGDisplayShowCursor(CGMainDisplayID())
-                cursorHidden = false
+            } else {
+                CGAssociateMouseAndMouseCursorPosition(1)
             }
             CoreGraphicsHelpers.disableGlobalWarpSuppression()
 

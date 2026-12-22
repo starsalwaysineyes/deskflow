@@ -71,7 +71,7 @@ final class HeadlessDriver {
     func emit(_ action: HostAction) {
         let line: String
         switch action {
-        case .captureLocalCursor(let hide): line = "ACTION capture hide=\(hide)\n"
+        case .captureLocalCursor(let hide, _, _): line = "ACTION capture hide=\(hide)\n"
         case .releaseLocalCursor(let x, let y): line = String(format: "ACTION release x=%.1f y=%.1f\n", x, y)
         case .injectMouseMove(let x, let y, let b, _): line = String(format: "ACTION move x=%.1f y=%.1f b=%d\n", x, y, b)
         case .injectMouseButton(let b, let d, let c, let x, let y, _): line = String(format: "ACTION button b=%d down=%d clicks=%d x=%.1f y=%.1f\n", b.rawValue, d ? 1 : 0, c, x, y)

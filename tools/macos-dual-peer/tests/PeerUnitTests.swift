@@ -117,7 +117,9 @@ struct PeerUnitTests {
         // 1. Left sweeps across RIGHT edge -> enters Right!
         let suppressed = left.handleLocalMouseMove(localX: 1511.5, localY: 491, deltaX: 5, deltaY: 0, flags: 0, nowNs: t)
         precondition(suppressed && left.state == .controllingRemote)
-        precondition(leftActions.contains(.captureLocalCursor(hide: true)))
+        precondition(leftActions.contains {
+            if case .captureLocalCursor(true, let px, _) = $0 { return px >= 1510.5 } else { return false }
+        })
         guard case .reliable(_, let enterMsg) = leftSent.removeFirst() else { preconditionFailure("Expected enter") }
 
         // Deliver enter TWICE (Wi-Fi + BLE) -> exact-once!
