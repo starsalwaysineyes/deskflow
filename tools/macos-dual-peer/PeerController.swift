@@ -23,6 +23,8 @@ enum ControlState: Equatable, CustomStringConvertible {
 enum HostAction: Equatable {
     case captureLocalCursor(hide: Bool, parkX: Double, parkY: Double)
     case releaseLocalCursor(warpX: Double, warpY: Double)
+    case hidePassiveCursor(nearX: Double, nearY: Double)
+    case showLocalCursor
     case injectMouseMove(x: Double, y: Double, buttonsMask: UInt8, flags: UInt64)
     case injectMouseButton(button: MouseButton, isDown: Bool, clickCount: UInt8, x: Double, y: Double, flags: UInt64)
     case injectScroll(isContinuous: Bool, deltaX: Int16, deltaY: Int16, scrollPhase: UInt8, momentumPhase: UInt8, flags: UInt64)
@@ -114,8 +116,12 @@ final class PeerController {
 
     var isSharingPaused: Bool = false {
         didSet {
-            if isSharingPaused && state == .controllingRemote {
-                forceReleaseToLocal(notifyPeer: true)
+            if isSharingPaused {
+                if state == .controllingRemote {
+                    forceReleaseToLocal(notifyPeer: true)
+                } else if state == .local {
+                    onHostAction?(.showLocalCursor)
+                }
             }
             onStateChanged?()
         }
@@ -533,6 +539,7 @@ final class PeerController {
         peerConnected = connected
         if !connected {
             forceReleaseToLocal(notifyPeer: false)
+            onHostAction?(.showLocalCursor)
         } else if !wasConnected {
             // Always send our exact physical display rectangles immediately upon connect.
             sendReliable(.setDisplays(displays: localDisplays))
@@ -610,6 +617,7 @@ final class PeerController {
 
     func emergencyRelease() {
         forceReleaseToLocal(notifyPeer: true)
+        onHostAction?(.showLocalCursor)
     }
 
     private func clampToNearestLocal(_ x: Double, _ y: Double, inset: Double = 6) -> (Double, Double) {
@@ -1233,11 +1241,12 @@ final class PeerController {
         case .leave(let epoch, let x16, let y16):
             guard state == .controlledByRemote, epoch == currentEpoch else { return }
             releaseHeldRemoteInputs()
-            // Move peer's cursor cleanly flush to the exit seam before releasing so fast flicks
-            // don't leave the remote cursor stranded ~100px short of the edge.
+            // Hide this Mac's idle cursor (parked off Menu Bar / Dock) when pointer leaves back
+            // to peer, matching Deskflow OSXComputer::leave() so only ONE cursor is visible at a time.
+            // Any subsequent .enter or physical trackpad/mouse touch restores it immediately.
             let (ex, ey) = clampToNearestLocal(fromCoord16(x16), fromCoord16(y16), inset: 0)
-            onHostAction?(.injectMouseMove(x: ex, y: ey, buttonsMask: 0, flags: 0))
             state = .local
+            onHostAction?(.hidePassiveCursor(nearX: ex, nearY: ey))
             onStateChanged?()
 
         case .reclaim(let epoch):

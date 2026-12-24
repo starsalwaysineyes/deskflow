@@ -229,10 +229,12 @@ final class MacHID {
     private var runLoopSource: CFRunLoopSource?
     private var cursorHideCount = 0
     private var mouseDissociated = false
+    private var passiveCursorHidden = false
     private var capturedAnchor: CGPoint?
     private var lastCaptureVerifyNs: UInt64 = 0
     private var lastDriftRelockNs: UInt64 = 0
     private var captureRelockWork: DispatchWorkItem?
+    private var passiveHideVerifyWork: DispatchWorkItem?
     private var displayCallbackRegistered = false
     private var lastInjectedPos: CGPoint?
     private var lastActivityWakeNs: UInt64 = 0
@@ -400,6 +402,9 @@ final class MacHID {
     func restoreCursorAndMouse() {
         captureRelockWork?.cancel()
         captureRelockWork = nil
+        passiveHideVerifyWork?.cancel()
+        passiveHideVerifyWork = nil
+        passiveCursorHidden = false
         capturedAnchor = nil
         CoreGraphicsHelpers.disableGlobalWarpSuppression()
         if mouseDissociated {
@@ -419,31 +424,81 @@ final class MacHID {
         }
     }
 
-    private func hideLocalCursorOnce() {
+    private func hideLocalCursorOnce(forceRefresh: Bool = false) {
         CoreGraphicsHelpers.enableCursorInBackground()
-        // Only increment CGDisplayHideCursor when the cursor is actually visible (or first hide)
-        // so hide/show balance stays exact and never leaves the cursor stuck invisible.
+        // If WindowServer / Dock / another app resurrected cursor visibility while our hide count
+        // was already >0, unwind our per-connection hide count first so it never balloons to hundreds.
+        if forceRefresh && cursorHideCount > 0 {
+            while cursorHideCount > 0 {
+                CGDisplayShowCursor(CGMainDisplayID())
+                cursorHideCount -= 1
+            }
+        }
         if cursorHideCount == 0 || CoreGraphicsHelpers.isCursorVisible() == true {
             CGDisplayHideCursor(CGMainDisplayID())
             cursorHideCount += 1
         }
     }
 
-    /// Safe anchor point near the crossing edge, nudged away from extreme 32pt screen corners
-    /// so macOS Hot Corners / Menu Bar / Dock tracking areas don't force-unhide/re-associate cursor.
-    private func safeEdgeAnchor(parkX: Double, parkY: Double) -> CGPoint {
+    private func showPassiveCursorIfNeeded() {
+        passiveHideVerifyWork?.cancel()
+        passiveHideVerifyWork = nil
+        guard passiveCursorHidden || (controller.state != .controllingRemote && cursorHideCount > 0) else { return }
+        passiveCursorHidden = false
+        CoreGraphicsHelpers.enableCursorInBackground()
+        while cursorHideCount > 0 {
+            CGDisplayShowCursor(CGMainDisplayID())
+            cursorHideCount -= 1
+        }
+        if CoreGraphicsHelpers.isCursorVisible() == false {
+            CGDisplayShowCursor(CGMainDisplayID())
+        }
+    }
+
+    /// Computes a Dock-free, MenuBar-free, HotCorner-free interior anchor in Quartz coordinates.
+    /// CRITICAL: Parking a hidden cursor on the macOS Dock (bottom/left/right) or Menu Bar (top)
+    /// causes Dock.app / WindowServer to continuously resurrect cursor visibility (`visible=1`),
+    /// producing dual visible cursors on top/bottom or Dock-edge layouts.
+    private func safeHiddenAnchor(parkX: Double, parkY: Double) -> CGPoint {
         let disp = controller.localDisplays.first(where: { $0.contains(parkX, parkY, margin: 4.0) })
             ?? controller.localDisplays.first
             ?? .defaultDisplay
-        var x = parkX
-        var y = parkY
-        let isVerticalEdge = (abs(parkX - disp.minX) <= 3.0) || (abs(parkX - (disp.maxX - 1.0)) <= 3.0)
-        if isVerticalEdge {
-            y = min(disp.maxY - 32.0, max(disp.minY + 32.0, y))
-        } else {
-            x = min(disp.maxX - 32.0, max(disp.minX + 32.0, x))
+
+        var visMinX = disp.minX
+        var visMaxX = disp.maxX
+        var visMinY = disp.minY
+        var visMaxY = disp.maxY
+
+        let screens = NSScreen.screens
+        let primaryH = screens.first(where: { $0.frame.origin == .zero })?.frame.height
+            ?? CGDisplayBounds(CGMainDisplayID()).height
+        for screen in screens {
+            let f = screen.frame
+            let qMinX = Double(f.minX)
+            let qMaxX = Double(f.maxX)
+            let qMinY = Double(primaryH - f.maxY)
+            let qMaxY = Double(primaryH - f.minY)
+            if abs(qMinX - disp.minX) <= 2.0 && abs(qMaxX - disp.maxX) <= 2.0 &&
+               abs(qMinY - disp.minY) <= 2.0 && abs(qMaxY - disp.maxY) <= 2.0 {
+                let vf = screen.visibleFrame
+                visMinX = Double(vf.minX)
+                visMaxX = Double(vf.maxX)
+                visMinY = Double(primaryH - vf.maxY)
+                visMaxY = Double(primaryH - vf.minY)
+                break
+            }
         }
-        return CGPoint(x: x, y: y)
+
+        // Stay strictly clear of Dock (both fixed and auto-hide), Menu Bar, Stage Manager,
+        // Hot Corners, and window resize borders on all 4 sides.
+        let safeMinX = max(disp.minX + 64.0, visMinX + 24.0)
+        let safeMaxX = min(disp.maxX - 64.0, visMaxX - 24.0)
+        let safeMinY = max(disp.minY + 64.0, visMinY + 24.0)
+        let safeMaxY = min(disp.maxY - 110.0, visMaxY - 24.0)
+
+        let x = safeMinX <= safeMaxX ? min(safeMaxX, max(safeMinX, parkX)) : disp.midX
+        let y = safeMinY <= safeMaxY ? min(safeMaxY, max(safeMinY, parkY)) : disp.midY
+        return CGPoint(x: x.rounded(), y: y.rounded())
     }
 
     /// Re-locks mouse dissociation and cursor hiding immediately if macOS WindowServer (or another
@@ -468,7 +523,7 @@ final class MacHID {
         CGAssociateMouseAndMouseCursorPosition(0)
         mouseDissociated = true
         if visible {
-            hideLocalCursorOnce()
+            hideLocalCursorOnce(forceRefresh: true)
         }
         if nowNs >= lastDriftRelockNs && (nowNs - lastDriftRelockNs) >= 500_000_000 {
             lastDriftRelockNs = nowNs
@@ -497,8 +552,12 @@ final class MacHID {
     func perform(_ action: HostAction) {
         switch action {
         case .captureLocalCursor(let hide, let parkX, let parkY):
-            // 1. Disable global warp suppression (0ms freeze!) and snap local cursor to safe edge anchor.
-            let anchor = safeEdgeAnchor(parkX: parkX, parkY: parkY)
+            // 1. Disable global warp suppression (0ms freeze!) and pull local cursor strictly clear
+            //    of Dock / Menu Bar / Hot Corners BEFORE hiding so Dock.app cannot resurrect it!
+            passiveHideVerifyWork?.cancel()
+            passiveHideVerifyWork = nil
+            passiveCursorHidden = false
+            let anchor = safeHiddenAnchor(parkX: parkX, parkY: parkY)
             capturedAnchor = anchor
             let nowNs = peerNowNs()
             lastCaptureVerifyNs = nowNs
@@ -508,13 +567,13 @@ final class MacHID {
             // 2. Hide cursor and dissociate directly (NEVER call Associate(1) right before Associate(0)
             //    inside CGEventTap — that races with 1000Hz external mice and leaves both cursors moving!).
             if hide {
-                hideLocalCursorOnce()
+                hideLocalCursorOnce(forceRefresh: cursorHideCount > 0)
             }
             CGAssociateMouseAndMouseCursorPosition(0)
             mouseDissociated = true
 
-            // 3. 15ms post-crossing verification catches any in-flight hardware mouse packet that raced
-            //    with WindowServer during the crossing frame.
+            // 3. 15ms post-crossing verification catches any in-flight hardware mouse packet or
+            //    Dock hover end-animation that raced with WindowServer during the crossing frame.
             captureRelockWork?.cancel()
             let verify = DispatchWorkItem { [weak self] in
                 guard let self, self.controller.state == .controllingRemote, let anchor = self.capturedAnchor else { return }
@@ -525,7 +584,7 @@ final class MacHID {
                     if drifted { CGWarpMouseCursorPosition(anchor) }
                     CGAssociateMouseAndMouseCursorPosition(0)
                     self.mouseDissociated = true
-                    if hide { self.hideLocalCursorOnce() }
+                    if hide { self.hideLocalCursorOnce(forceRefresh: true) }
                 }
             }
             captureRelockWork = verify
@@ -534,6 +593,9 @@ final class MacHID {
         case .releaseLocalCursor(let warpX, let warpY):
             captureRelockWork?.cancel()
             captureRelockWork = nil
+            passiveHideVerifyWork?.cancel()
+            passiveHideVerifyWork = nil
+            passiveCursorHidden = false
             capturedAnchor = nil
             // Zero global warp suppression before and after warping so returning local cursor
             // moves smoothly on the very first 120Hz frame with zero 250ms freeze!
@@ -551,9 +613,39 @@ final class MacHID {
             mouseDissociated = false
             CoreGraphicsHelpers.disableGlobalWarpSuppression()
 
+        case .hidePassiveCursor(let nearX, let nearY):
+            // Controlled Mac after `.leave`: park hidden cursor off Menu Bar / Dock without
+            // dissociating local mouse so touching this Mac's own trackpad shows it instantly.
+            let anchor = safeHiddenAnchor(parkX: nearX, parkY: nearY)
+            CoreGraphicsHelpers.disableGlobalWarpSuppression()
+            CGWarpMouseCursorPosition(anchor)
+            hideLocalCursorOnce(forceRefresh: cursorHideCount > 0)
+            passiveCursorHidden = true
+            passiveHideVerifyWork?.cancel()
+            let verify = DispatchWorkItem { [weak self] in
+                guard let self, self.passiveCursorHidden, self.controller.state == .local else { return }
+                if CoreGraphicsHelpers.isCursorVisible() == true {
+                    self.hideLocalCursorOnce(forceRefresh: true)
+                }
+            }
+            passiveHideVerifyWork = verify
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(25), execute: verify)
+
+        case .showLocalCursor:
+            if controller.state != .controllingRemote {
+                showPassiveCursorIfNeeded()
+            }
+
         case .injectMouseMove(let x, let y, let buttonsMask, let flags):
             noteRemoteUserActivity()
             let pos = CGPoint(x: x, y: y)
+            if passiveCursorHidden {
+                // Warp to exact entry point while STILL hidden, then unhide so cursor appears
+                // cleanly right at the crossing seam with zero flash at the interior park point.
+                CoreGraphicsHelpers.disableGlobalWarpSuppression()
+                CGWarpMouseCursorPosition(pos)
+                showPassiveCursorIfNeeded()
+            }
             let type: CGEventType
             let btn: CGMouseButton
             if (buttonsMask & (1 << MouseButton.left.rawValue)) != 0 {
@@ -579,6 +671,11 @@ final class MacHID {
         case .injectMouseButton(let button, let isDown, let clickCount, let x, let y, let flags):
             noteRemoteUserActivity()
             let pos = CGPoint(x: x, y: y)
+            if passiveCursorHidden {
+                CoreGraphicsHelpers.disableGlobalWarpSuppression()
+                CGWarpMouseCursorPosition(pos)
+                showPassiveCursorIfNeeded()
+            }
             lastInjectedPos = pos
             let (type, cgBtn): (CGEventType, CGMouseButton)
             switch button {
@@ -700,6 +797,9 @@ final class MacHID {
         let suppress: Bool
         switch type {
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            if passiveCursorHidden {
+                showPassiveCursorIfNeeded()
+            }
             let nowNs = peerNowNs()
             let loc = event.location
             let dx = event.getDoubleValueField(.mouseEventDeltaX)
@@ -715,21 +815,25 @@ final class MacHID {
             )
 
         case .leftMouseDown, .leftMouseUp:
+            if passiveCursorHidden { showPassiveCursorIfNeeded() }
             let clicks = UInt8(min(255, max(1, event.getIntegerValueField(.mouseEventClickState))))
             suppress = controller.handleLocalMouseButton(button: .left, isDown: type == .leftMouseDown,
                                                          clickCount: clicks, flags: flags)
 
         case .rightMouseDown, .rightMouseUp:
+            if passiveCursorHidden { showPassiveCursorIfNeeded() }
             let clicks = UInt8(min(255, max(1, event.getIntegerValueField(.mouseEventClickState))))
             suppress = controller.handleLocalMouseButton(button: .right, isDown: type == .rightMouseDown,
                                                          clickCount: clicks, flags: flags)
 
         case .otherMouseDown, .otherMouseUp:
+            if passiveCursorHidden { showPassiveCursorIfNeeded() }
             let clicks = UInt8(min(255, max(1, event.getIntegerValueField(.mouseEventClickState))))
             suppress = controller.handleLocalMouseButton(button: .other, isDown: type == .otherMouseDown,
                                                          clickCount: clicks, flags: flags)
 
         case .scrollWheel:
+            if passiveCursorHidden { showPassiveCursorIfNeeded() }
             let isCont = event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
             let dyRaw = isCont
                 ? event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)

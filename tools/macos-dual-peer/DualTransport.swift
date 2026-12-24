@@ -89,6 +89,7 @@ final class DualTransport: NSObject {
     private var udpOutboundRetryWork: DispatchWorkItem?
     private var udpOutboundRetryDelayMs: Int = 600
     private var udpOutboundStartedNs: UInt64 = 0
+    private var loggedSilentWiFiRefresh = false
 
     // BLE in-process L2CAP (left = Peripheral, right = Central)
     private var peripheralManager: CBPeripheralManager?
@@ -351,8 +352,13 @@ final class DualTransport: NSObject {
             if udpOutbound == nil {
                 startUDPOutbound()
             } else if !wifiRecent && outboundOld {
-                peerLog("Wi-Fi UDP silent >10s; refreshing outbound connection to \(peerHost)")
+                if !loggedSilentWiFiRefresh {
+                    peerLog("Wi-Fi UDP silent >10s; refreshing outbound connection to \(peerHost)")
+                    loggedSilentWiFiRefresh = true
+                }
                 startUDPOutbound()
+            } else if wifiRecent {
+                loggedSilentWiFiRefresh = false
             }
         }
         sendHello(on: .wifi, echoSalt: echo)

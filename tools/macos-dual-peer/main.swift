@@ -73,6 +73,8 @@ final class HeadlessDriver {
         switch action {
         case .captureLocalCursor(let hide, _, _): line = "ACTION capture hide=\(hide)\n"
         case .releaseLocalCursor(let x, let y): line = String(format: "ACTION release x=%.1f y=%.1f\n", x, y)
+        case .hidePassiveCursor(let x, let y): line = String(format: "ACTION hide_passive x=%.1f y=%.1f\n", x, y)
+        case .showLocalCursor: line = "ACTION show_local\n"
         case .injectMouseMove(let x, let y, let b, _): line = String(format: "ACTION move x=%.1f y=%.1f b=%d\n", x, y, b)
         case .injectMouseButton(let b, let d, let c, let x, let y, _): line = String(format: "ACTION button b=%d down=%d clicks=%d x=%.1f y=%.1f\n", b.rawValue, d ? 1 : 0, c, x, y)
         case .injectScroll(let cont, let dx, let dy, _, _, _): line = "ACTION scroll cont=\(cont ? 1 : 0) dx=\(dx) dy=\(dy)\n"

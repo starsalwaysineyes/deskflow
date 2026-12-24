@@ -383,5 +383,18 @@ struct PeerUnitTests {
         precondition(a2.handleLocalToggleInputSource())
         for intent in a2Sent { if case .reliable(_, let m) = intent { s2.handleRemoteMessage(m, lane: .wifi) } }
         precondition(s2Actions.contains(.toggleInputSource), "Peer must receive toggleInputSource action!")
+
+        // 11. Leaving peer back to local hides peer's passive cursor (no lingering dual cursor); disconnect restores it!
+        s2Actions.removeAll(); a2Sent.removeAll()
+        _ = a2.handleLocalMouseMove(localX: 0, localY: 0, deltaX: -50, deltaY: 0, flags: 0, nowNs: t + 700_000_000)
+        precondition(a2.state == .local)
+        for intent in a2Sent { if case .reliable(_, let m) = intent { s2.handleRemoteMessage(m, lane: .wifi) } }
+        precondition(s2.state == .local)
+        precondition(s2Actions.contains {
+            if case .hidePassiveCursor = $0 { return true } else { return false }
+        }, "Controlled peer must hide passive cursor on .leave!")
+        s2Actions.removeAll()
+        s2.updatePeerConnected(false)
+        precondition(s2Actions.contains(.showLocalCursor), "Peer disconnect must restore local cursor visibility!")
     }
 }
